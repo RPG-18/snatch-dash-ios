@@ -1,0 +1,31 @@
+# Formatting belongs to swift-format; keep this list focused on code quality.
+included:
+  - SnatchDash
+  - SnatchDashTests
+  - SnatchDashUITests
+
+excluded:
+  - .agents
+  - .omp
+  - .build
+  - build
+  - DerivedData
+
+only_rules:
+  - class_delegate_protocol
+  - cyclomatic_complexity
+  - discarded_notification_center_observer
+  - duplicate_conditions
+  - duplicate_enum_cases
+  - force_cast
+  - force_try
+  - notification_center_detachment
+  - unused_closure_parameter
+  - weak_delegate
+
+cyclomatic_complexity:
+  warning: 15
+  error: 25
+
+force_cast: error
+force_try: error

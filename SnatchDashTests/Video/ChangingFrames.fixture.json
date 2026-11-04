@@ -1,0 +1,18 @@
+{
+  "format": "H.264 Annex-B",
+  "dimensions": "526x300",
+  "frameRate": 4,
+  "averageBitRate": 200000,
+  "profile": "Baseline",
+  "level": "2.1",
+  "provenance": "Generated 2026-11-04 with macOS VideoToolbox software H.264 encoder at the Android dash dimensions/bitrate from four programmatically-created solid-color BGRA frames; no third-party source material.",
+  "license": "CC0-1.0",
+  "sourceFramesBGRA": ["2020E0FF", "20E020FF", "E02020FF", "20E0E0FF"],
+  "sha256": "9a30aa0e0eca783fbb9681af2b2e1fe3da3f41fd9f17b4cb9b07082e82dbe6fb",
+  "accessUnits": [
+    {"ptsMilliseconds": 0, "byteCount": 965},
+    {"ptsMilliseconds": 250, "byteCount": 1234},
+    {"ptsMilliseconds": 500, "byteCount": 1174},
+    {"ptsMilliseconds": 750, "byteCount": 1247}
+  ]
+}

@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# Xcode build products and per-user state
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.xcscmblueprint
+*.ipa
+*.dSYM/
+*.dSYM.zip
+*.xcarchive/
+
+# Swift Package Manager build products (keep Package.resolved)
+.build/
+
+# Local editor settings
+.idea/
+
+# Local credentials
+.env
+.env.*
+!.env.example
