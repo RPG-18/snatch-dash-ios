@@ -1,0 +1,39 @@
+# Balanced routing for Swift/iOS development.
+modelRoleStorage: project
+defaultThinkingLevel: medium
+
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:medium
+  task: "@default"
+  plan: openai-codex/gpt-6.2-astra:high
+  slow: "@plan"
+  advisor: "@slow"
+  smol: openai-codex/gpt-6-luna:medium
+  scout: openai-codex/gpt-6.1-terra:medium
+  commit: openai-codex/gpt-6.1-terra:low
+  tiny: openai-codex/gpt-6-luna:low
+  vision: "@default"
+
+# Opt in to a second reviewer only when needed.
+advisor:
+  enabled: false
+
+# Do not downgrade Swift implementation to Luna on the first edit.
+prewalk:
+  enabled: false
+  auto: off
+
+task:
+  maxConcurrency: 4
+  maxRecursionDepth: 1
+  prewalk: false
+  showResolvedModelBadge: true
+  agentModelOverrides:
+    task: "@task"
+    scout: "@scout"
+    sonic: "@smol:low"
+    reviewer: "@slow"
+    security-reviewer: "@slow"
+
+lsp:
+  formatOnWrite: false
