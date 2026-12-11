@@ -9,6 +9,9 @@ extension DashConnectionServices {
             open: { link in
                 let gate = DashTrafficGate()
                 let transport = try await DashUDPTransport.open(link: link, trafficGate: gate)
+                #if DEBUG && os(iOS)
+                    let acceptanceWire = AcceptanceWireAudit()
+                #endif
                 let session = K1GSession(
                     ssid: link.ssid,
                     transport: transport,
@@ -19,12 +22,20 @@ extension DashConnectionServices {
                             trafficGate: gate
                         )
                         return RTPStream(
-                            send: { try await socket.send($0, host: peer, port: 5000) },
+                            send: { packet in
+                                #if DEBUG && os(iOS)
+                                    let ticket = acceptanceWire.ticket()
+                                #endif
+                                try await socket.send(packet, host: peer, port: 5000)
+                                #if DEBUG && os(iOS)
+                                    if let ticket { acceptanceWire.count(.rtpTX, ticket: ticket) }
+                                #endif
+                            },
                             closeTransport: { await socket.close() }
                         )
                     }
                 )
-                return DashSessionHandle(
+                let handle = DashSessionHandle(
                     run: { try await session.run() },
                     close: { await session.close(farewell: $0) },
                     events: {
@@ -46,8 +57,24 @@ extension DashConnectionServices {
                         continuation.onTermination = { _ in forwarding.cancel() }
                         return stream
                     },
-                    setTrafficPaused: { gate.setPaused($0) }
+                    setTrafficPaused: { gate.setPaused($0) },
+                    updateMedia: { await session.updateMedia($0, requireProjection: true) },
+                    video: DashVideoDestination(
+                        start: { try await session.startProjection() },
+                        stop: { await session.stopProjection() },
+                        configure: { await session.updateCodecConfiguration($0) },
+                        enqueue: { await session.enqueue($0) }
+                    )
                 )
+                #if DEBUG && os(iOS)
+                    var observedHandle = handle
+                    observedHandle.setAcceptanceObserver = { observer in
+                        await session.setAcceptanceObserver(observer, audit: acceptanceWire)
+                    }
+                    return observedHandle
+                #else
+                    return handle
+                #endif
             }
         )
     }

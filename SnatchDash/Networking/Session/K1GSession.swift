@@ -163,6 +163,26 @@ actor K1GSession: DashSessionService {
     private var projectionStopSent = false
     private var projectionOffSent = false
 
+    #if DEBUG && os(iOS)
+        private struct AcceptanceArtwork {
+            let ticket: UUID
+            let revision: UInt64
+            let marker: AcceptanceArtworkMarker
+            var sentFrames = 0
+            var markerSent = false
+        }
+
+        private var acceptanceWire: AcceptanceWireAudit?
+        private var acceptanceArtwork: AcceptanceArtwork?
+
+        func setAcceptanceObserver(_ observer: AcceptanceWireAudit.Observer?, audit: AcceptanceWireAudit) {
+            guard state != .closed else { return }
+            acceptanceArtwork = nil
+            audit.setObserver(observer)
+            acceptanceWire = observer == nil ? nil : audit
+        }
+    #endif
+
     init(
         ssid: String,
         transport: any K1GTransport,
@@ -209,6 +229,11 @@ actor K1GSession: DashSessionService {
         guard acceptingCommands else { throw K1GSessionError.closed }
         hasRun = true
         setState(.handshaking)
+        #if DEBUG && os(iOS)
+            let audit = acceptanceWire
+            let ticket = audit?.ticket()
+            if let ticket { audit?.emit(.handshaking, ticket: ticket) }
+        #endif
         lastReceiveAt = timing.now()
 
         startWriter()
@@ -235,6 +260,9 @@ actor K1GSession: DashSessionService {
             guard acceptingCommands else { throw K1GSessionError.closed }
 
             setState(.ready(peer: peer))
+            #if DEBUG && os(iOS)
+                if let ticket { audit?.emit(.navEntryCompleted, ticket: ticket) }
+            #endif
             eventContinuation.yield(.ready(peer: peer))
         } catch is CancellationError {
             await close(farewell: false)
@@ -345,6 +373,9 @@ actor K1GSession: DashSessionService {
 
         replayMediaSnapshot()
         setState(.projecting(peer: peer))
+        #if DEBUG && os(iOS)
+            acceptanceWire?.projection(active: true)
+        #endif
         eventContinuation.yield(.projectionStarted(peer: peer))
     }
 
@@ -408,6 +439,9 @@ actor K1GSession: DashSessionService {
         terminateControl: Bool
     ) async {
         let mediaSend = activeMediaSend
+        #if DEBUG && os(iOS)
+            finishAcceptanceArtwork(completed: false)
+        #endif
         mediaEpoch &+= 1
         artworkRevision &+= 1
         playbackRevision &+= 1
@@ -441,6 +475,9 @@ actor K1GSession: DashSessionService {
         }
         guard publishStopped, acceptingCommands, let peer else { return }
         setState(.ready(peer: peer))
+        #if DEBUG && os(iOS)
+            acceptanceWire?.projection(active: false)
+        #endif
         eventContinuation.yield(.projectionStopped)
     }
 
@@ -455,9 +492,15 @@ actor K1GSession: DashSessionService {
         navigation = snapshot
     }
 
-    func updateMedia(_ snapshot: K1GMediaSnapshot?) async {
+    func updateMedia(_ snapshot: K1GMediaSnapshot?, requireProjection: Bool = false) async {
+        if requireProjection {
+            guard case .projecting = state, acceptingCommands else { return }
+        }
         let activeSend = activeMediaSend
         activeSend?.cancel()
+        #if DEBUG && os(iOS)
+            finishAcceptanceArtwork(completed: false)
+        #endif
         media = snapshot
         artworkRevision &+= 1
         playbackRevision &+= 1
@@ -467,6 +510,11 @@ actor K1GSession: DashSessionService {
         let acceptedEpoch = mediaEpoch
         let acceptedArtworkRevision = artworkRevision
         let acceptedPlaybackRevision = playbackRevision
+        #if DEBUG && os(iOS)
+            if case .projecting = state, acceptingCommands {
+                requestAcceptanceArtwork(snapshot)
+            }
+        #endif
         pendingArtwork = nil
         deferredPlayback = nil
         _ = await activeSend?.result
@@ -512,6 +560,9 @@ actor K1GSession: DashSessionService {
         guard rtpStream === stream else { return }
         rtpStream = nil
         failedRTPStream = stream
+        #if DEBUG && os(iOS)
+            acceptanceWire?.projection(active: false)
+        #endif
         eventContinuation.yield(.projectionStopped)
         let detail: String
         switch failure {
@@ -594,6 +645,9 @@ actor K1GSession: DashSessionService {
             projectionStopOperation = nil
         }
         if projectionWasActive {
+            #if DEBUG && os(iOS)
+                acceptanceWire?.projection(active: false)
+            #endif
             eventContinuation.yield(.projectionStopped)
         }
 
@@ -605,6 +659,10 @@ actor K1GSession: DashSessionService {
 
         failQueuedWriterRequests(.closed)
         setState(.closed)
+        #if DEBUG && os(iOS)
+            acceptanceWire?.setObserver(nil)
+            acceptanceWire = nil
+        #endif
         eventContinuation.finish()
         stateContinuation.finish()
     }
@@ -667,6 +725,11 @@ actor K1GSession: DashSessionService {
             }
             if var artwork = pendingArtwork {
                 guard isCurrentMedia(epoch: artwork.epoch, artwork: artwork.revision, playback: nil) else {
+                    #if DEBUG && os(iOS)
+                        if acceptanceArtwork?.revision == artwork.revision {
+                            finishAcceptanceArtwork(completed: false)
+                        }
+                    #endif
                     pendingArtwork = nil
                     continue
                 }
@@ -695,6 +758,16 @@ actor K1GSession: DashSessionService {
                 }
                 lastArtworkCompletion = timing.now()
                 artwork.index += 1
+                #if DEBUG && os(iOS)
+                    if let observed = acceptanceArtwork,
+                        observed.revision == artwork.revision,
+                        artwork.index == artwork.frames.count
+                    {
+                        finishAcceptanceArtwork(
+                            completed: observed.markerSent && observed.sentFrames == artwork.frames.count
+                        )
+                    }
+                #endif
                 pendingArtwork = artwork.index == artwork.frames.count ? nil : artwork
                 continue
             }
@@ -729,6 +802,11 @@ actor K1GSession: DashSessionService {
                 return
             }
             try await sendPacket(packet, validity: request.validity)
+            #if DEBUG && os(iOS)
+                if acceptanceArtwork != nil {
+                    recordAcceptanceArtworkSend(request)
+                }
+            #endif
             if let response = request.authResponse {
                 try? auth.markKeySent(response)
             }
@@ -758,13 +836,24 @@ actor K1GSession: DashSessionService {
         }
     }
 
+    private func sendDatagram(_ packet: Data) async throws {
+        #if DEBUG && os(iOS)
+            let audit = acceptanceWire
+            let ticket = audit?.ticket()
+        #endif
+        try await transport.send(packet)
+        #if DEBUG && os(iOS)
+            if let ticket { audit?.count(.controlTX, ticket: ticket) }
+        #endif
+    }
+
     private func sendPacket(_ packet: Data, validity: RequestValidity) async throws {
         switch validity {
         case .always:
-            try await transport.send(packet)
+            try await sendDatagram(packet)
         case .projectionStart(let operationID):
             let operation = Task {
-                try await transport.send(packet)
+                try await self.sendDatagram(packet)
             }
             activeProjectionStartSend = ProjectionStartSend(
                 operationID: operationID,
@@ -790,7 +879,7 @@ actor K1GSession: DashSessionService {
         case .media:
             let id = UUID()
             let operation = Task {
-                try await transport.send(packet)
+                try await self.sendDatagram(packet)
             }
             activeMediaSend = operation
             activeMediaSendID = id
@@ -892,6 +981,9 @@ actor K1GSession: DashSessionService {
                 Task { await receipt.fail(error) }
             }
         }
+        #if DEBUG && os(iOS)
+            finishAcceptanceArtwork(completed: false)
+        #endif
         pendingArtwork = nil
         deferredPlayback = nil
     }
@@ -990,8 +1082,58 @@ actor K1GSession: DashSessionService {
         }
     }
 
+    #if DEBUG && os(iOS)
+        private func requestAcceptanceArtwork(_ snapshot: K1GMediaSnapshot?) {
+            guard let audit = acceptanceWire, let ticket = audit.ticket() else { return }
+            let marker: AcceptanceArtworkMarker
+            if let snapshot {
+                guard snapshot.artworkJPEG != nil else { return }
+                switch snapshot.title {
+                case "Обложка A": marker = .a
+                case "Обложка B": marker = .b
+                default: marker = .other
+                }
+            } else {
+                marker = .clear
+            }
+            acceptanceArtwork = AcceptanceArtwork(ticket: ticket, revision: artworkRevision, marker: marker)
+            audit.emit(.artworkRequested(revision: artworkRevision, marker: marker), ticket: ticket)
+        }
+
+        private func recordAcceptanceArtworkSend(_ request: WriterRequest) {
+            guard case .media(let epoch, let revision?, _) = request.validity,
+                acceptanceArtwork?.revision == revision,
+                isCurrentMedia(epoch: epoch, artwork: revision, playback: nil)
+            else { return }
+
+            switch request.command {
+            case .albumArtChunk:
+                acceptanceArtwork?.sentFrames += 1
+            case .albumArtMarker(true):
+                acceptanceArtwork?.markerSent = true
+            case .albumArtMarker(false) where acceptanceArtwork?.marker == .clear:
+                finishAcceptanceArtwork(completed: true)
+            default:
+                break
+            }
+        }
+
+        private func finishAcceptanceArtwork(completed: Bool) {
+            guard let artwork = acceptanceArtwork else { return }
+            acceptanceArtwork = nil
+            let fact: AcceptanceWireFact =
+                completed
+                ? .artworkCompleted(revision: artwork.revision, marker: artwork.marker)
+                : .artworkCancelled(revision: artwork.revision, marker: artwork.marker)
+            acceptanceWire?.emit(fact, ticket: artwork.ticket)
+        }
+    #endif
+
     private func replayMediaSnapshot() {
         guard let media else { return }
+        #if DEBUG && os(iOS)
+            requestAcceptanceArtwork(media)
+        #endif
         enqueueMediaSnapshot(media, replay: true)
     }
 
@@ -1025,6 +1167,9 @@ actor K1GSession: DashSessionService {
                 index: 0
             )
         } else {
+            #if DEBUG && os(iOS)
+                finishAcceptanceArtwork(completed: false)
+            #endif
             enqueueWithoutWaiting(.albumArtMarker(false), validity: general)
             pendingArtwork = nil
         }
@@ -1177,6 +1322,11 @@ actor K1GSession: DashSessionService {
                     continue
                 }
                 lastReceiveAt = timing.now()
+                #if DEBUG && os(iOS)
+                    if let audit = acceptanceWire, let ticket = audit.ticket() {
+                        audit.count(.controlRX, ticket: ticket)
+                    }
+                #endif
                 let authEligibleAttempt = auth.successEligibleAttempt
                 for message in messages {
                     try await handle(
@@ -1237,7 +1387,15 @@ actor K1GSession: DashSessionService {
             try await sendControl(.decoderOpenedAck(keyFrame: keyFrame))
             eventContinuation.yield(.decoderOpened(keyFrame: keyFrame))
         case .button(let code, _):
+            #if DEBUG && os(iOS)
+                let audit = acceptanceWire
+                let ticket = audit?.ticket()
+                if let ticket { audit?.emit(.buttonReceived(code: code), ticket: ticket) }
+            #endif
             try await sendControl(.buttonAck(code))
+            #if DEBUG && os(iOS)
+                if let ticket { audit?.emit(.buttonAcknowledged(code: code), ticket: ticket) }
+            #endif
             eventContinuation.yield(.button(code))
         case .identity(let sub, let cipher):
             let plaintext = try? auth.decryptIdentity(cipher)

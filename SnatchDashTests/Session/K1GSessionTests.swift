@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+#if DEBUG && os(iOS)
+    import os
+#endif
 @testable import SnatchDash
 
 private enum SessionRTPProbeError: Error {
@@ -204,6 +207,53 @@ struct K1GSessionTests {
         await harness.session.close(farewell: false)
         harness.collector.cancel()
     }
+
+    #if DEBUG && os(iOS)
+        @Test("wire records identical button presses separately, each before its completed ACK")
+        func wireRecordsDuplicateButtons() async throws {
+            enum ButtonFact: Equatable, Sendable {
+                case received
+                case acknowledged
+            }
+
+            let harness = try await makeReadySession()
+            let audit = AcceptanceWireAudit()
+            let observed = OSAllocatedUnfairLock<[ButtonFact]>(initialState: [])
+            await harness.session.setAcceptanceObserver(
+                { fact in
+                    switch fact {
+                    case .buttonReceived(code: 0x09):
+                        observed.withLock { $0.append(.received) }
+                    case .buttonAcknowledged(code: 0x09):
+                        observed.withLock { $0.append(.acknowledged) }
+                    default:
+                        break
+                    }
+                },
+                audit: audit
+            )
+
+            let duplicate = (UInt8(0x09), UInt8(0x00), Data([0, 1, 0x09]))
+            // The sentinel ACK cannot start until both preceding buttons have completed.
+            await harness.transport.deliver(
+                incomingPacket([duplicate, duplicate, (0x09, 0x00, Data([0, 1, 0x0A]))])
+            )
+
+            var sentCount = harness.sentCount
+            try await waitForPendingCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received])
+            try await permitCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+
+            try await waitForPendingCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received, .acknowledged, .received])
+            try await permitCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            try await waitForPendingCommand(.buttonAck(0x0A), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received, .acknowledged, .received, .acknowledged])
+
+            await harness.session.close(farewell: false)
+            harness.collector.cancel()
+        }
+    #endif
 
     @Test("auth reset allows five retries and clears the sixth")
     func authenticationRejectBudget() async throws {

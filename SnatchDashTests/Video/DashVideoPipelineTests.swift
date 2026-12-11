@@ -1,0 +1,611 @@
+import Foundation
+import Testing
+import os
+
+@testable import SnatchDash
+
+@Suite(.timeLimit(.minutes(1)))
+struct DashVideoPipelineTests {
+    private func source() -> DashFrameSource { DashFrameSource { _, _ in true } }
+
+    @Test func delayedResultsKeepSubmissionPTSAndQueueFullDoesNotRetry() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination(results: [.queueFull, .accepted, .accepted])
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let first = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.advance(.milliseconds(500))
+        let second = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.advance(.milliseconds(500))
+        let dropped = try #require(await submissions.next())
+        #expect(!dropped.accepted)
+        #expect(await sleeps.next() == .milliseconds(500))
+        let initialConfig = Data([0x67, 1, 0x68, 1])
+        let changedConfig = Data([0x67, 2, 0x68, 2])
+        await encoder.emit(first, configuration: initialConfig)
+        #expect(await acknowledgements.next() == first.id)
+        clock.advance(.milliseconds(500))
+        let fourth = try #require(await submissions.next())
+        #expect(fourth.accepted)
+        await encoder.emit(second, configuration: changedConfig)
+        #expect(await acknowledgements.next() == second.id)
+        await encoder.emit(fourth, configuration: changedConfig)
+        #expect(await acknowledgements.next() == fourth.id)
+        #expect(first.presentationTime == .zero)
+        #expect(second.presentationTime == .milliseconds(500))
+        #expect(fourth.presentationTime == .milliseconds(1500))
+        #expect(
+            await sink.deliveries == [
+                .configuration(initialConfig), .frame(.zero, .queueFull),
+                .configuration(changedConfig), .frame(.milliseconds(500), .accepted),
+                .frame(.milliseconds(1500), .accepted),
+            ])
+        await pipeline.stop()
+    }
+
+    @Test func concurrentStartsForSamePreparingSourceShareOneRun() async throws {
+        let encoder = PipelineTestEncoder(blockPreparation: true)
+        let unused = PipelineTestEncoder()
+        let sequence = PipelineTestEncoderSequence([encoder, unused])
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: ConnectionTestClock().timing,
+            encoderFactory: { sequence.next() })
+        var preparations = encoder.preparations.makeAsyncIterator()
+        var submissions = encoder.submissions.makeAsyncIterator()
+        let frameSource = source()
+        let first = Task { try await pipeline.start(source: frameSource) }
+        #expect(await preparations.next() != nil)
+        let second = Task { try await pipeline.start(source: frameSource) }
+        await encoder.releasePreparation()
+        try await first.value
+        try await second.value
+        #expect(await submissions.next()?.presentationTime == .zero)
+        #expect(await unused.attempts.isEmpty)
+        #expect(await pipeline.state == .running)
+        await pipeline.stop()
+    }
+
+    @Test func repeatedStartKeepsOneTimelineAndMotionChangesProfileTogether() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination()
+        let speed = OSAllocatedUnfairLock(initialState: 0.0)
+        let frameSource = DashFrameSource(speed: { speed.withLock { $0 } }) { _, _ in true }
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        try await pipeline.start(source: frameSource)
+        let idle = try #require(await submissions.next())
+        #expect(idle.profile == .idle)
+        #expect(await sleeps.next() == .milliseconds(500))
+        try await pipeline.start(source: frameSource)
+        speed.withLock { $0 = 1 }
+        clock.advance(.milliseconds(500))
+        let moving = try #require(await submissions.next())
+        #expect(moving.presentationTime == .milliseconds(500))
+        #expect(moving.profile.fps == 4)
+        #expect(moving.profile.bitrate == 200_000)
+        #expect(await sleeps.next() == .milliseconds(250))
+        await encoder.emit(idle, configuration: Data([1]))
+        #expect(await acknowledgements.next() == idle.id)
+        speed.withLock { $0 = 0 }
+        clock.advance(.milliseconds(250))
+        let dwelling = try #require(await submissions.next())
+        #expect(dwelling.profile == .moving)
+        await pipeline.stop()
+    }
+
+    @Test func slowSubmissionSkipsMissedTicksInsteadOfCatchingUp() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder(blockSubmission: true)
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let first = try #require(await submissions.next())
+        clock.jumpWithoutWaking(.seconds(5))
+        await encoder.releaseSubmission()
+        #expect(await sleeps.next() == .milliseconds(500))
+        #expect(await encoder.attempts == [first])
+        clock.advance(.milliseconds(500))
+        let next = try #require(await submissions.next())
+        #expect(next.presentationTime == .milliseconds(5500))
+        #expect(next.profile == .idle)
+        await pipeline.stop()
+    }
+
+    @Test func immediateResumeWaitsForDistinctWireMillisecond() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let first = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        await pipeline.resume()
+        #expect(await sleeps.next() == .milliseconds(1))
+        #expect(await encoder.attempts == [first])
+        clock.advance(.milliseconds(1))
+        let resumed = try #require(await submissions.next())
+        #expect(resumed.presentationTime == .milliseconds(1))
+        #expect(resumed.epoch != first.epoch)
+        await pipeline.stop()
+    }
+
+    @Test func resumeWaitsForNaturalKeyFrameAfterDiscardingReferenceOutput() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let first = try #require(await submissions.next())
+        await encoder.emit(first, configuration: Data([1]))
+        #expect(await acknowledgements.next() == first.id)
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.advance(.milliseconds(500))
+        let old = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.jumpWithoutWaking(.seconds(10))
+        await pipeline.resume()
+        let predicted = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        await encoder.emit(old, configuration: Data([1]), isKeyFrame: false)
+        #expect(await acknowledgements.next() == old.id)
+        await encoder.emit(predicted, configuration: Data([2]), isKeyFrame: false)
+        #expect(await acknowledgements.next() == predicted.id)
+        #expect(await sink.deliveries == [.configuration(Data([1])), .frame(.zero, .accepted)])
+        clock.advance(.milliseconds(500))
+        let keyFrame = try #require(await submissions.next())
+        await encoder.emit(keyFrame, configuration: Data([2]))
+        #expect(await acknowledgements.next() == keyFrame.id)
+        #expect(
+            await sink.deliveries == [
+                .configuration(Data([1])), .frame(.zero, .accepted),
+                .configuration(Data([2])), .frame(.seconds(11), .accepted),
+            ])
+        await pipeline.stop()
+    }
+
+    @Test func resumeDiscardsOldEpochAndPreservesTimeline() async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let old = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.jumpWithoutWaking(.seconds(100))
+        await pipeline.resume()
+        let resumed = try #require(await submissions.next())
+        #expect(resumed.epoch != old.epoch)
+        #expect(resumed.presentationTime == .seconds(100))
+        await encoder.emit(old, configuration: Data([1]))
+        #expect(await acknowledgements.next() == old.id)
+        #expect(await sink.deliveries.isEmpty)
+        await encoder.emit(resumed, configuration: Data([2]))
+        #expect(await acknowledgements.next() == resumed.id)
+        #expect(
+            await sink.deliveries == [
+                .configuration(Data([2])), .frame(.seconds(100), .accepted),
+            ])
+        #expect(await sleeps.next() == .milliseconds(500))
+        clock.advance(.milliseconds(500))
+        let next = try #require(await submissions.next())
+        #expect(next.presentationTime == .milliseconds(100_500))
+        await pipeline.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func invalidationDuringConfigurationCannotPublishOldAccessUnit(stop: Bool) async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination(blockConfiguration: true)
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var configurations = sink.configurations.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let old = try #require(await submissions.next())
+        #expect(await sleeps.next() == .milliseconds(500))
+        await encoder.emit(old, configuration: Data([1]))
+        #expect(await configurations.next() == Data([1]))
+        if stop {
+            await pipeline.stop()
+            #expect(await sink.deliveries == [.configuration(Data([1]))])
+            #expect(await encoder.isClosed)
+        } else {
+            clock.jumpWithoutWaking(.seconds(10))
+            await pipeline.resume()
+            let fresh = try #require(await submissions.next())
+            #expect(await sleeps.next() == .milliseconds(500))
+            await encoder.emit(fresh, configuration: Data([2]), isKeyFrame: false)
+            await sink.releaseConfiguration()
+            #expect(await acknowledgements.next() == old.id)
+            #expect(await acknowledgements.next() == fresh.id)
+            #expect(await sink.deliveries == [.configuration(Data([1]))])
+            clock.advance(.milliseconds(500))
+            let keyFrame = try #require(await submissions.next())
+            await encoder.emit(keyFrame, configuration: Data([2]))
+            #expect(await acknowledgements.next() == keyFrame.id)
+            #expect(
+                await sink.deliveries == [
+                    .configuration(Data([1])), .configuration(Data([2])),
+                    .frame(.milliseconds(10_500), .accepted),
+                ])
+            await pipeline.stop()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func stopInterruptsPartialStartAndAllowsFreshRun(blockDestination: Bool) async throws {
+        let old = PipelineTestEncoder(blockPreparation: !blockDestination)
+        let replacement = PipelineTestEncoder()
+        let sequence = PipelineTestEncoderSequence([old, replacement])
+        let sink = PipelineTestDestination(blockStart: blockDestination)
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: ConnectionTestClock().timing,
+            encoderFactory: { sequence.next() })
+        var preparation = old.preparations.makeAsyncIterator()
+        var starts = sink.starts.makeAsyncIterator()
+        var submissions = replacement.submissions.makeAsyncIterator()
+        let frameSource = source()
+        let starting = Task { try await pipeline.start(source: frameSource) }
+        if blockDestination {
+            #expect(await starts.next() != nil)
+        } else {
+            #expect(await preparation.next() != nil)
+        }
+        await pipeline.stop()
+        do {
+            try await starting.value
+            Issue.record("A stopped preparation must not report a successful start")
+        } catch is CancellationError {
+            // Expected: teardown invalidated the partially acquired run.
+        }
+        #expect(await pipeline.state == .stopped)
+        #expect(await sink.deliveries.isEmpty)
+        #expect(await old.isClosed)
+        try await pipeline.start(source: frameSource)
+        let fresh = try #require(await submissions.next())
+        #expect(fresh.presentationTime == .zero)
+        #expect(await pipeline.state == .running)
+        await pipeline.stop()
+    }
+
+    @Test func cancellingCallerCleansPendingPreparationWithoutExplicitStop() async throws {
+        let encoder = PipelineTestEncoder(blockPreparation: true)
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(destination: sink.destination, encoderFactory: { encoder })
+        var preparations = encoder.preparations.makeAsyncIterator()
+        let frameSource = source()
+        let starting = Task { try await pipeline.start(source: frameSource) }
+        #expect(await preparations.next() != nil)
+        starting.cancel()
+        do {
+            try await starting.value
+            Issue.record("Cancellation must reach the start caller")
+        } catch is CancellationError {
+            // The cancellation handler owns cleanup even though this caller is cancelled.
+        }
+        #expect(await encoder.isClosed)
+        #expect(await pipeline.state == .stopped)
+        #expect(await sink.deliveries.isEmpty)
+    }
+
+    @Test func cancelledStopCallerStillJoinsAllOwnedWork() async throws {
+        let encoder = PipelineTestEncoder(blockSubmission: true)
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(destination: sink.destination, encoderFactory: { encoder })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        _ = try #require(await submissions.next())
+        let stopping = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await pipeline.stop()
+        }
+        await stopping.value
+        #expect(await encoder.isClosed)
+        #expect(await sink.isStopped)
+        #expect(await sink.deliveries.isEmpty)
+        #expect(await pipeline.state == .stopped)
+    }
+
+    @Test(arguments: [K1GProjectionEnqueueResult.closed, .notReady, .notProjecting])
+    func destinationRejectionStopsProducer(result: K1GProjectionEnqueueResult) async throws {
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination(results: [result])
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: ConnectionTestClock().timing,
+            encoderFactory: { encoder }, stateChanged: { await sink.record($0) })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var states = sink.states.makeAsyncIterator()
+        var acknowledgements = encoder.acknowledgements.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let frame = try #require(await submissions.next())
+        await encoder.emit(frame, configuration: Data([1]))
+        #expect(await acknowledgements.next() == frame.id)
+        while let state = await states.next() {
+            if case .failed = state { break }
+        }
+        #expect(await encoder.isClosed)
+        #expect(await sink.isStopped)
+        #expect(await sink.deliveries == [.configuration(Data([1])), .frame(.zero, result)])
+        await pipeline.stop()
+    }
+
+    @Test func failedConfigurationNeverPublishesItsAccessUnit() async throws {
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination(configurationAccepted: false)
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, encoderFactory: { encoder },
+            stateChanged: { await sink.record($0) })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var states = sink.states.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let frame = try #require(await submissions.next())
+        await encoder.emit(frame, configuration: Data([9]))
+        while let state = await states.next() {
+            if case .failed = state { break }
+        }
+        #expect(await sink.deliveries == [.configuration(Data([9]))])
+        #expect(await encoder.isClosed)
+        await pipeline.stop()
+    }
+
+    @Test func encoderFailureIsTerminalUntilExplicitStart() async throws {
+        let encoder = PipelineTestEncoder()
+        let replacement = PipelineTestEncoder()
+        let sequence = PipelineTestEncoderSequence([encoder, replacement])
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: ConnectionTestClock().timing,
+            encoderFactory: { sequence.next() }, stateChanged: { await sink.record($0) })
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var replacements = replacement.submissions.makeAsyncIterator()
+        var states = sink.states.makeAsyncIterator()
+        let frameSource = source()
+        try await pipeline.start(source: frameSource)
+        _ = try #require(await submissions.next())
+        await encoder.fail()
+        while let state = await states.next() {
+            if case .failed = state { break }
+        }
+        #expect(await encoder.isClosed)
+        #expect(await replacement.attempts.isEmpty)
+        try await pipeline.start(source: frameSource)
+        #expect(await replacements.next()?.presentationTime == .zero)
+        await pipeline.stop()
+    }
+}
+
+private struct PipelineTestSubmission: Sendable, Equatable {
+    let id: UInt64
+    let epoch: UInt64
+    let presentationTime: Duration
+    let profile: DashVideoProfile
+    let accepted: Bool
+}
+
+private actor PipelineTestEncoder: DashVideoEncoding {
+    nonisolated let output: AsyncThrowingStream<DashEncodedFrame, any Error>
+    private let outputContinuation: AsyncThrowingStream<DashEncodedFrame, any Error>.Continuation
+    nonisolated let submissions: AsyncStream<PipelineTestSubmission>
+    private let submitted: AsyncStream<PipelineTestSubmission>.Continuation
+    nonisolated let preparations: AsyncStream<Bool>
+    private let prepared: AsyncStream<Bool>.Continuation
+    nonisolated let acknowledgements: AsyncStream<UInt64>
+    private let acknowledged: AsyncStream<UInt64>.Continuation
+    private var preparationGate: CheckedContinuation<Void, any Error>?
+    private var submissionGate: CheckedContinuation<Void, any Error>?
+    private var blockPreparation: Bool
+    private var blockSubmission: Bool
+    private var pending: Set<UInt64> = []
+    private(set) var attempts: [PipelineTestSubmission] = []
+    private(set) var isClosed = false
+
+    init(blockPreparation: Bool = false, blockSubmission: Bool = false) {
+        self.blockPreparation = blockPreparation
+        self.blockSubmission = blockSubmission
+        (output, outputContinuation) = AsyncThrowingStream.makeStream()
+        (submissions, submitted) = AsyncStream.makeStream()
+        (preparations, prepared) = AsyncStream.makeStream()
+        (acknowledgements, acknowledged) = AsyncStream.makeStream()
+    }
+
+    func prepare() async throws {
+        if blockPreparation {
+            try await withCheckedThrowingContinuation { continuation in
+                preparationGate = continuation
+                prepared.yield(true)
+            }
+        } else {
+            prepared.yield(true)
+        }
+        try Task.checkCancellation()
+    }
+
+    func submit(
+        source: DashFrameSource, presentationTime: Duration, profile: DashVideoProfile, epoch: UInt64
+    ) async throws -> Bool {
+        let accepted = pending.count < 2 && !isClosed
+        let frame = PipelineTestSubmission(
+            id: UInt64(attempts.count), epoch: epoch, presentationTime: presentationTime,
+            profile: profile, accepted: accepted)
+        attempts.append(frame)
+        if accepted { pending.insert(frame.id) }
+        if blockSubmission {
+            blockSubmission = false
+            try await withCheckedThrowingContinuation { continuation in
+                submissionGate = continuation
+                submitted.yield(frame)
+            }
+        } else {
+            submitted.yield(frame)
+        }
+        try Task.checkCancellation()
+        return accepted
+    }
+
+    func releasePreparation() {
+        preparationGate?.resume()
+        preparationGate = nil
+    }
+
+    func releaseSubmission() {
+        submissionGate?.resume()
+        submissionGate = nil
+    }
+
+    func emit(_ frame: PipelineTestSubmission, configuration: Data, isKeyFrame: Bool = true) {
+        guard pending.contains(frame.id) else { return }
+        outputContinuation.yield(
+            DashEncodedFrame(
+                id: frame.id, epoch: frame.epoch, configuration: configuration,
+                accessUnit: EncodedAccessUnit(
+                    annexB: Data([
+                        0, 0, 0, 1, isKeyFrame ? 0x65 : 0x41, UInt8(truncatingIfNeeded: frame.id),
+                    ]),
+                    presentationTime: frame.presentationTime, isKeyFrame: isKeyFrame)))
+    }
+
+    func acknowledge(_ id: UInt64) {
+        pending.remove(id)
+        acknowledged.yield(id)
+    }
+
+    func fail() { outputContinuation.finish(throwing: DashVideoError.invalidOutput("test failure")) }
+
+    func close() {
+        isClosed = true
+        preparationGate?.resume(throwing: CancellationError())
+        preparationGate = nil
+        submissionGate?.resume(throwing: CancellationError())
+        submissionGate = nil
+        pending.removeAll()
+        outputContinuation.finish()
+    }
+}
+
+private final class PipelineTestEncoderSequence: Sendable {
+    private let encoders: OSAllocatedUnfairLock<[PipelineTestEncoder]>
+
+    init(_ encoders: [PipelineTestEncoder]) {
+        self.encoders = OSAllocatedUnfairLock(initialState: encoders)
+    }
+
+    func next() -> PipelineTestEncoder { encoders.withLock { $0.removeFirst() } }
+}
+
+private actor PipelineTestDestination {
+    enum Delivery: Sendable, Equatable {
+        case configuration(Data)
+        case frame(Duration, K1GProjectionEnqueueResult)
+    }
+
+    nonisolated let starts: AsyncStream<Bool>
+    private let started: AsyncStream<Bool>.Continuation
+    nonisolated let states: AsyncStream<DashVideoState>
+    private let changed: AsyncStream<DashVideoState>.Continuation
+    nonisolated let configurations: AsyncStream<Data>
+    private let configured: AsyncStream<Data>.Continuation
+    private var configurationGate: CheckedContinuation<Bool, Never>?
+    private var blockConfiguration: Bool
+    private var startGate: CheckedContinuation<Void, any Error>?
+    private var blockStart: Bool
+    private let configurationAccepted: Bool
+    private var results: [K1GProjectionEnqueueResult]
+    private(set) var deliveries: [Delivery] = []
+    private(set) var isStopped = false
+
+    init(
+        results: [K1GProjectionEnqueueResult] = [], blockStart: Bool = false,
+        configurationAccepted: Bool = true, blockConfiguration: Bool = false
+    ) {
+        self.results = results
+        self.blockStart = blockStart
+        self.configurationAccepted = configurationAccepted
+        self.blockConfiguration = blockConfiguration
+        (starts, started) = AsyncStream.makeStream()
+        (states, changed) = AsyncStream.makeStream()
+        (configurations, configured) = AsyncStream.makeStream()
+    }
+
+    nonisolated var destination: DashVideoDestination {
+        DashVideoDestination(
+            start: { try await self.start() }, stop: { await self.stop() },
+            configure: { await self.configure($0) }, enqueue: { await self.enqueue($0) })
+    }
+
+    private func start() async throws {
+        isStopped = false
+        if blockStart {
+            blockStart = false
+            try await withCheckedThrowingContinuation { continuation in
+                startGate = continuation
+                started.yield(true)
+            }
+        } else {
+            started.yield(true)
+        }
+        try Task.checkCancellation()
+    }
+
+    private func stop() {
+        isStopped = true
+        startGate?.resume(throwing: CancellationError())
+        startGate = nil
+        configurationGate?.resume(returning: false)
+        configurationGate = nil
+    }
+
+    private func configure(_ configuration: Data) async -> Bool {
+        deliveries.append(.configuration(configuration))
+        if blockConfiguration {
+            blockConfiguration = false
+            return await withCheckedContinuation { continuation in
+                configurationGate = continuation
+                configured.yield(configuration)
+            }
+        }
+        configured.yield(configuration)
+        return configurationAccepted
+    }
+
+    func releaseConfiguration() {
+        configurationGate?.resume(returning: configurationAccepted)
+        configurationGate = nil
+    }
+
+    private func enqueue(_ frame: EncodedAccessUnit) -> K1GProjectionEnqueueResult {
+        let result = results.isEmpty ? .accepted : results.removeFirst()
+        deliveries.append(.frame(frame.presentationTime, result))
+        return result
+    }
+
+    func record(_ state: DashVideoState) { changed.yield(state) }
+}

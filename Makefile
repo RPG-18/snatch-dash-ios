@@ -9,7 +9,7 @@ SWIFT_FORMAT_VERSION := 6.4.4
 SWIFT_DIRS := $(wildcard SnatchDash SnatchDashTests SnatchDashUITests)
 TEST_DESTINATION ?= platform=iOS Simulator,name=iPhone 17
 
-.PHONY: tools check-tools check-format-tool lint format-check format check build test ci
+.PHONY: tools check-tools check-format-tool lint format-check format check build test ci video-smoke
 
 tools: $(SWIFTLINT)
 
@@ -48,3 +48,16 @@ test:
 ci: check
 	$(MAKE) build
 	$(MAKE) test
+
+# Native macOS diagnostic: actual encoder, app-owned connection, K1G and loopback RTP.
+# It does not exercise iOS Wi-Fi permissions, broadcast or the physical dash.
+video-smoke:
+	mkdir -p .build
+	xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
+		SnatchDash/Video/*.swift \
+		SnatchDash/Networking/DashConnection.swift SnatchDash/Networking/DashWiFiError.swift \
+		SnatchDash/Networking/DashTrafficGate.swift SnatchDash/Networking/DashTiming.swift \
+		SnatchDash/Networking/Protocol/*.swift SnatchDash/Networking/Session/*.swift \
+		SnatchDash/Networking/Video/*.swift SnatchDash/Networking/Transport/*.swift \
+		tools/VideoSmoke.swift -o .build/video-smoke
+	.build/video-smoke

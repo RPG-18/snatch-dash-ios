@@ -1,0 +1,506 @@
+import Foundation
+
+#if DEBUG && os(iOS)
+    import CoreMedia
+
+    enum AcceptanceVideoFact: Sendable {
+        struct Sample: Sendable {
+            let firstPTSMs: Int64?
+            let lastPTSMs: Int64?
+            let minIntervalMs: Int64?
+            let maxIntervalMs: Int64?
+            let accessUnits: Int
+            let bytes: Int
+            let minAUBytes: Int
+            let maxAUBytes: Int
+            let idrCount: Int
+            let submissionDrops: Int
+            let encoderDrops: Int
+            let deliveryDrops: Int
+            let fps: Double?
+            let bitrate: Double?
+            let partial: Bool
+        }
+
+        case started
+        case profileRequested(fps: Int, bitrate: Int, ptsMs: Int64)
+        case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
+        case sample(Sample)
+        case ended(failed: Bool)
+    }
+
+    private struct AcceptanceVideoDiagnostics {
+        typealias Sink = @Sendable (UUID, AcceptanceVideoFact) -> Void
+
+        let stream: UUID
+        let sink: Sink
+        private var profile: DashVideoProfile?
+        private var configuration: Data?
+        private var previousEncoderID: UInt64? = 0
+        private var windowStart: Duration?
+        private var firstPTS: Duration?
+        private var lastPTS: Duration?
+        private var minInterval: Duration?
+        private var maxInterval: Duration?
+        private var firstBytes = 0
+        private var accessUnits = 0
+        private var bytes = 0
+        private var minAUBytes = 0
+        private var maxAUBytes = 0
+        private var idrCount = 0
+        private var submissionDrops = 0
+        private var encoderDrops = 0
+        private var deliveryDrops = 0
+
+        init(stream: UUID, sink: @escaping Sink) {
+            self.stream = stream
+            self.sink = sink
+        }
+
+        func emit(_ fact: AcceptanceVideoFact) { sink(stream, fact) }
+
+        mutating func request(_ next: DashVideoProfile, pts: Duration, now: Duration) {
+            if profile != next {
+                profile = next
+                emit(.profileRequested(fps: next.fps, bitrate: next.bitrate, ptsMs: Self.milliseconds(pts)))
+            }
+            beginWindow(at: now)
+        }
+
+        mutating func submitted(_ accepted: Bool, now: Duration) {
+            if !accepted { submissionDrops += 1 }
+            // Keep drop-only windows visible even when the encoder produces no output.
+            if accessUnits == 0, let windowStart, now - windowStart >= .seconds(1) { flush() }
+        }
+
+        mutating func droppedDelivery(now: Duration) {
+            beginWindow(at: now)
+            deliveryDrops += 1
+        }
+
+        mutating func append(_ frame: DashEncodedFrame, now: Duration) {
+            beginWindow(at: now)
+            if configuration != frame.configuration {
+                configuration = frame.configuration
+                if let fact = Self.format(frame.configuration) { emit(fact) }
+            }
+            if let previousEncoderID, frame.id > previousEncoderID {
+                // Ordered encoder output reserves an ID per successful submission, including VT drops.
+                encoderDrops += Int(clamping: frame.id - previousEncoderID - 1)
+            }
+            previousEncoderID = frame.id
+            let unit = frame.accessUnit
+            let size = unit.annexB.count
+            let pts = unit.presentationTime
+            if let lastPTS {
+                let interval = pts - lastPTS
+                minInterval = min(minInterval ?? interval, interval)
+                maxInterval = max(maxInterval ?? interval, interval)
+            } else {
+                firstPTS = pts
+                firstBytes = size
+            }
+            lastPTS = pts
+            minAUBytes = accessUnits == 0 ? size : min(minAUBytes, size)
+            maxAUBytes = max(maxAUBytes, size)
+            accessUnits += 1
+            bytes += size
+            if unit.isKeyFrame { idrCount += 1 }
+            if let firstPTS, pts - firstPTS >= .seconds(1) { flush() }
+        }
+
+        mutating func resume() {
+            flush()
+            // Old-epoch outputs can be discarded, so their IDs do not prove a codec drop.
+            previousEncoderID = nil
+        }
+
+        mutating func flush() {
+            guard accessUnits > 0 || submissionDrops > 0 || encoderDrops > 0 || deliveryDrops > 0 else {
+                windowStart = nil
+                return
+            }
+            let span = (firstPTS.flatMap { first in lastPTS.map { $0 - first } } ?? .zero).components
+            let seconds = Double(span.seconds) + Double(span.attoseconds) / 1e18
+            emit(
+                .sample(
+                    .init(
+                        firstPTSMs: firstPTS.map(Self.milliseconds),
+                        lastPTSMs: lastPTS.map(Self.milliseconds),
+                        minIntervalMs: minInterval.map(Self.milliseconds),
+                        maxIntervalMs: maxInterval.map(Self.milliseconds),
+                        accessUnits: accessUnits, bytes: bytes, minAUBytes: minAUBytes, maxAUBytes: maxAUBytes,
+                        idrCount: idrCount, submissionDrops: submissionDrops, encoderDrops: encoderDrops,
+                        deliveryDrops: deliveryDrops,
+                        fps: seconds > 0 ? Double(accessUnits - 1) / seconds : nil,
+                        bitrate: seconds > 0 ? Double(bytes - firstBytes) * 8 / seconds : nil,
+                        partial: seconds < 1
+                    )))
+            windowStart = nil
+            firstPTS = nil
+            lastPTS = nil
+            minInterval = nil
+            maxInterval = nil
+            firstBytes = 0
+            accessUnits = 0
+            bytes = 0
+            minAUBytes = 0
+            maxAUBytes = 0
+            idrCount = 0
+            submissionDrops = 0
+            encoderDrops = 0
+            deliveryDrops = 0
+        }
+
+        private mutating func beginWindow(at now: Duration) {
+            if windowStart == nil { windowStart = now }
+        }
+
+        private static func milliseconds(_ duration: Duration) -> Int64 {
+            let components = duration.components
+            return components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000
+        }
+
+        private static func format(_ data: Data) -> AcceptanceVideoFact? {
+            let units = AcceptanceAnnexB.units(in: data)
+            guard let sps = units.first(where: { $0.type == 7 })?.payload, sps.count >= 4,
+                let pps = units.first(where: { $0.type == 8 })?.payload
+            else { return nil }
+            return data.withUnsafeBytes { bytes in
+                guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return nil }
+                let pointers = [base + (sps.lowerBound - data.startIndex), base + (pps.lowerBound - data.startIndex)]
+                var format: CMVideoFormatDescription?
+                let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: nil, parameterSetCount: 2, parameterSetPointers: pointers,
+                    parameterSetSizes: [sps.count, pps.count], nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+                guard status == noErr, let format else { return nil }
+                let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+                return .format(
+                    profileIDC: Int(data[sps.lowerBound + 1]), levelIDC: Int(data[sps.lowerBound + 3]),
+                    width: Int(dimensions.width), height: Int(dimensions.height))
+            }
+        }
+    }
+#endif
+
+/// One producer and one ordered consumer belong to a single session run.
+/// The encoder owns the finite input/output slots until the consumer acknowledges them.
+actor DashVideoPipeline {
+    private struct Run {
+        let id: UUID
+        let source: DashFrameSource
+        let encoder: any DashVideoEncoding
+        var epoch: UInt64
+        var origin: Duration?
+        var lastPresentationTime: Duration?
+        var motion = DashVideoMotion()
+        var configuration: Data?
+        var needsKeyFrame = true
+        #if DEBUG && os(iOS)
+            var acceptance: AcceptanceVideoDiagnostics?
+        #endif
+    }
+
+    private let destination: DashVideoDestination
+    private let timing: DashTiming
+    private let encoderFactory: DashVideoEncoderFactory
+    private let stateChanged: @Sendable (DashVideoState) async -> Void
+    private(set) var state: DashVideoState = .stopped
+    private var run: Run?
+    private var epoch: UInt64 = 0
+    private var stopRevision: UInt64 = 0
+    private var schedulerRevision: UInt64 = 0
+    private var preparation: Task<Void, any Error>?
+    private var producer: Task<Void, Never>?
+    private var consumer: Task<Void, Never>?
+    private var closing: Task<Void, Never>?
+
+    #if DEBUG && os(iOS)
+        private var acceptanceDiagnostics:
+            (
+                bind: @Sendable (UUID) -> Void,
+                sink: @Sendable (UUID, AcceptanceVideoFact) -> Void
+            )?
+
+        /// Set before starting. The immutable per-run sink never follows a later generation.
+        func setAcceptanceDiagnostics(
+            bind: @escaping @Sendable (UUID) -> Void,
+            sink: @escaping @Sendable (UUID, AcceptanceVideoFact) -> Void
+        ) {
+            acceptanceDiagnostics = (bind, sink)
+        }
+    #endif
+
+    init(
+        destination: DashVideoDestination,
+        timing: DashTiming = .continuous,
+        encoderFactory: @escaping DashVideoEncoderFactory = { DashVideoEncoder() },
+        stateChanged: @escaping @Sendable (DashVideoState) async -> Void = { _ in }
+    ) {
+        self.destination = destination
+        self.timing = timing
+        self.encoderFactory = encoderFactory
+        self.stateChanged = stateChanged
+    }
+
+    func start(source: DashFrameSource) async throws {
+        try await start(source: source, stopRevision: stopRevision)
+    }
+
+    private func start(source: DashFrameSource, stopRevision request: UInt64) async throws {
+        guard request == stopRevision else { throw CancellationError() }
+        try Task.checkCancellation()
+        if let closing {
+            await closing.value
+            try Task.checkCancellation()
+            return try await start(source: source, stopRevision: request)
+        }
+        if let current = run {
+            if current.source.id == source.id {
+                if let preparation { try await waitForPreparation(preparation, id: current.id) }
+                return
+            }
+            beginTeardown(failure: nil)
+            await closing?.value
+            return try await start(source: source, stopRevision: request)
+        }
+        epoch &+= 1
+        let id = UUID()
+        run = Run(id: id, source: source, encoder: encoderFactory(), epoch: epoch)
+        #if DEBUG && os(iOS)
+            if let acceptanceDiagnostics {
+                acceptanceDiagnostics.bind(id)
+                run?.acceptance = AcceptanceVideoDiagnostics(stream: id, sink: acceptanceDiagnostics.sink)
+            }
+        #endif
+        state = .preparing
+        let task = Task { try await self.prepare(id: id) }
+        preparation = task
+        try await waitForPreparation(task, id: id)
+    }
+
+    private func waitForPreparation(_ task: Task<Void, any Error>, id: UUID) async throws {
+        try await withTaskCancellationHandler {
+            do {
+                try await task.value
+                try Task.checkCancellation()
+            } catch {
+                if run?.id == id { beginTeardown(failure: nil) }
+                let pendingClose = closing
+                await pendingClose?.value
+                throw error
+            }
+        } onCancel: {
+            Task { await self.cancel(id: id) }
+        }
+    }
+
+    private func cancel(id: UUID) {
+        guard run?.id == id else { return }
+        beginTeardown(failure: nil)
+    }
+
+    private func prepare(id: UUID) async throws {
+        guard let current = run, current.id == id else { throw CancellationError() }
+        do {
+            await stateChanged(.preparing)
+            try check(id: id)
+            try await current.encoder.prepare()
+            try check(id: id)
+            try await destination.start()
+            try check(id: id)
+            run?.origin = timing.now()
+            #if DEBUG && os(iOS)
+                run?.acceptance?.emit(.started)
+            #endif
+            state = .running
+            await stateChanged(.running)
+            try check(id: id)
+            preparation = nil
+            schedulerRevision &+= 1
+            let revision = schedulerRevision
+            producer = Task { await self.produce(id: id, revision: revision) }
+            consumer = Task { await self.consume(id: id, encoder: current.encoder) }
+        } catch {
+            if run?.id == id {
+                beginTeardown(failure: error is CancellationError ? nil : error.localizedDescription)
+            }
+            throw error
+        }
+    }
+
+    private func check(id: UUID) throws {
+        try Task.checkCancellation()
+        guard run?.id == id else { throw CancellationError() }
+    }
+
+    func stop() async {
+        stopRevision &+= 1
+        if run != nil { beginTeardown(failure: nil) }
+        let pendingClose = closing
+        await pendingClose?.value
+    }
+
+    /// Called while the connection's traffic gate is closed, before it is reopened.
+    /// Old callbacks are discarded, but the same stream retains its PTS origin.
+    func resume() async {
+        guard run != nil else { return }
+        epoch &+= 1
+        run?.epoch = epoch
+        run?.configuration = nil
+        run?.needsKeyFrame = true
+        #if DEBUG && os(iOS)
+            run?.acceptance?.resume()
+        #endif
+        guard state == .running else { return }
+        schedulerRevision &+= 1
+        let revision = schedulerRevision
+        guard let id = run?.id else { return }
+        let previous = producer
+        previous?.cancel()
+        await previous?.value
+        guard run?.id == id, schedulerRevision == revision, state == .running else { return }
+        producer = Task { await self.produce(id: id, revision: revision) }
+    }
+
+    private func isCurrent(id: UUID, epoch: UInt64) -> Bool {
+        run?.id == id && run?.epoch == epoch && state == .running && !Task.isCancelled
+    }
+
+    private func produce(id: UUID, revision: UInt64) async {
+        var deadline = timing.now()
+        do {
+            while run?.id == id, schedulerRevision == revision, !Task.isCancelled {
+                let remaining = deadline - timing.now()
+                if remaining > .zero { try await timing.sleep(remaining) }
+                try check(id: id)
+                guard schedulerRevision == revision, var current = run,
+                    let origin = current.origin
+                else { return }
+                let now = timing.now()
+                let profile = current.motion.update(speed: current.source.speed(), now: now)
+                let presentationTime = now - origin
+                if let previous = current.lastPresentationTime, presentationTime < previous + .milliseconds(1) {
+                    // RTP preserves milliseconds, not nanoseconds. Wait rather than
+                    // fabricate PTS or submit two frames with the same wire timestamp.
+                    deadline = origin + previous + .milliseconds(1)
+                    continue
+                }
+                current.lastPresentationTime = presentationTime
+                #if DEBUG && os(iOS)
+                    current.acceptance?.request(profile, pts: presentationTime, now: now)
+                #endif
+                run = current
+                let submitted = try await current.encoder.submit(
+                    source: current.source, presentationTime: presentationTime,
+                    profile: profile, epoch: current.epoch)
+                guard run?.id == id, schedulerRevision == revision else { return }
+                #if DEBUG && os(iOS)
+                    if run?.acceptance != nil { run?.acceptance?.submitted(submitted, now: timing.now()) }
+                #else
+                    _ = submitted
+                #endif
+                let next = now + profile.interval
+                let finished = timing.now()
+                // Missed ticks are skipped, never replayed after a slow draw/encode.
+                deadline = next > finished ? next : finished + profile.interval
+            }
+        } catch {
+            guard run?.id == id, schedulerRevision == revision, !Task.isCancelled else { return }
+            beginTeardown(failure: error.localizedDescription)
+        }
+    }
+
+    private func consume(id: UUID, encoder: any DashVideoEncoding) async {
+        do {
+            for try await frame in encoder.output {
+                do {
+                    try await deliver(frame, id: id)
+                } catch {
+                    await encoder.acknowledge(frame.id)
+                    throw error
+                }
+                await encoder.acknowledge(frame.id)
+            }
+            guard run?.id == id, !Task.isCancelled else { return }
+            beginTeardown(failure: DashVideoError.invalidOutput("Поток энкодера завершён").localizedDescription)
+        } catch {
+            guard run?.id == id, !Task.isCancelled else { return }
+            beginTeardown(failure: error.localizedDescription)
+        }
+    }
+
+    private func deliver(_ frame: DashEncodedFrame, id: UUID) async throws {
+        guard isCurrent(id: id, epoch: frame.epoch) else { return }
+        let needsKeyFrame = run?.needsKeyFrame == true && !frame.accessUnit.isKeyFrame
+        #if DEBUG && os(iOS)
+            if run?.acceptance != nil {
+                let now = timing.now()
+                if needsKeyFrame { run?.acceptance?.droppedDelivery(now: now) }
+                run?.acceptance?.append(frame, now: now)
+            }
+        #endif
+        // A discarded pre-resume output may be a reference frame. Resume delivery
+        // only at a natural IDR; do not request a new GOP or send orphan P frames.
+        if needsKeyFrame { return }
+        if run?.configuration != frame.configuration {
+            let configured = await destination.configure(frame.configuration)
+            guard isCurrent(id: id, epoch: frame.epoch) else { return }
+            guard configured else { throw DashVideoError.destinationUnavailable }
+            run?.configuration = frame.configuration
+        }
+        let result = await destination.enqueue(frame.accessUnit)
+        guard isCurrent(id: id, epoch: frame.epoch) else { return }
+        switch result {
+        case .accepted: run?.needsKeyFrame = false
+        case .queueFull:
+            #if DEBUG && os(iOS)
+                if run?.acceptance != nil { run?.acceptance?.droppedDelivery(now: timing.now()) }
+            #endif
+            break
+        case .closed, .notReady, .notProjecting: throw DashVideoError.destinationUnavailable
+        }
+    }
+
+    /// Invalidate synchronously, then finish from an independent cleanup task. A failing
+    /// producer/consumer must return rather than await the cleanup that joins that task.
+    private func beginTeardown(failure: String?) {
+        #if DEBUG && os(iOS)
+            run?.acceptance?.flush()
+        #endif
+        guard let current = run else { return }
+        run = nil
+        epoch &+= 1
+        schedulerRevision &+= 1
+        let preparing = preparation
+        let producing = producer
+        let consuming = consumer
+        preparation = nil
+        producer = nil
+        consumer = nil
+        preparing?.cancel()
+        producing?.cancel()
+        consuming?.cancel()
+        state = .stopping
+        closing = Task {
+            await self.stateChanged(.stopping)
+            // Stop first: K1G stop must interrupt a still-pending projection start.
+            await self.destination.stop()
+            await current.encoder.close()
+            _ = await preparing?.result
+            await producing?.value
+            await consuming?.value
+            if preparing != nil { await self.destination.stop() }
+            #if DEBUG && os(iOS)
+                current.acceptance?.emit(.ended(failed: failure != nil))
+            #endif
+            await self.finishedTeardown(failure: failure)
+        }
+    }
+
+    private func finishedTeardown(failure: String?) async {
+        closing = nil
+        state = failure.map(DashVideoState.failed) ?? .stopped
+        await stateChanged(state)
+    }
+}

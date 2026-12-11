@@ -278,7 +278,14 @@ private actor ConnectionHarness {
                 await self.closed()
             },
             events: { signals },
-            setTrafficPaused: { await self.setPaused($0) }
+            setTrafficPaused: { await self.setPaused($0) },
+            updateMedia: { _ in },
+            video: DashVideoDestination(
+                start: { continuation.yield(.projection(true)) },
+                stop: { continuation.yield(.projection(false)) },
+                configure: { _ in true },
+                enqueue: { _ in .accepted }
+            )
         )
     }
 
