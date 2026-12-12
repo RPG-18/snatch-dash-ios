@@ -37,7 +37,7 @@
                         Button("Новый прогон", systemImage: "plus.circle") { creating = true }
                             .accessibilityIdentifier("acceptanceNew")
                     }
-                    .disabled(run.busy)
+                    .disabled(run.busy || run.ride.phase != .idle)
                 }
                 history
             }
@@ -70,7 +70,7 @@
                     "Не вводите SSID, пароль, IP, ключи или серийные номера. Без оборудования оставьте поля пустыми и зафиксируйте блокер в нужной задаче."
                 )
             }
-            .disabled(run.busy)
+            .disabled(run.busy || run.ride.phase != .idle)
         }
 
         private var checklist: some View {
@@ -82,7 +82,7 @@
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(criterion.title)
-                                Text("\(criterion.rawValue) · \(status(criterion).title)")
+                                Text("\(criterion.rawValue) · \(criterion.resultTitle(status(criterion)))")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }
@@ -153,7 +153,7 @@
                         Task { await run.refresh() }
                     }
                     .accessibilityIdentifier("acceptanceAttempt")
-                    .disabled(run.busy || run.activeRun == nil)
+                    .disabled(run.busy || run.activeRun == nil || run.ride.phase != .idle)
                 }
                 attempts
             }
@@ -171,12 +171,15 @@
                         if !attempt.missing.isEmpty {
                             Text("Не хватает: \(attempt.missing.joined(separator: "; "))").foregroundStyle(.secondary)
                         }
+                        if let summary = AcceptanceReport.rideSummary(attempt) {
+                            Text(summary).font(.footnote)
+                        }
                         ForEach(attempt.rows.reversed(), id: \.seq) { row in
                             Text(AcceptanceReport.describe(row, criterion: criterion)).font(.footnote)
                         }
                     } label: {
                         VStack(alignment: .leading) {
-                            Text(attempt.result.title)
+                            Text(criterion.resultTitle(attempt.result))
                             Text("Попытка \(attempt.id.uuidString.prefix(8))").font(.footnote).foregroundStyle(
                                 .secondary)
                         }
@@ -203,8 +206,16 @@
                     stimuli
                 }
                 if criterion.isLock {
+                    RideSection(ride: run.ride, canStart: run.canStartRide(with: model.snapshot)) {
+                        run.startRide(with: model.snapshot)
+                    }
                     Section {
-                        Button("Блокирую", systemImage: "lock") { run.lockMarker() }
+                        Button("Блокирую", systemImage: "lock") { run.lockMarker(with: model.snapshot) }
+                            .disabled(!run.canMarkLock(with: model.snapshot))
+                        if run.ride.phase == .active, !run.ride.hasFix {
+                            Text("Если нет измерения геопозиции, укажите это в наблюдении.")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if criterion == .recovery { wan }
@@ -219,24 +230,29 @@
                 Text(ready ? "K1G готов" : "Подключитесь в штатной форме и дождитесь K1G ready")
                 Text(model.videoStatus)
                 if [.fixture, .control, .lockNetwork].contains(criterion) {
-                    Button("Эталон H.264") { run.fixture() }.disabled(!ready || run.videoBusy)
+                    Button("Эталон H.264") { run.fixture() }
+                        .disabled(!ready || run.videoBusy || run.ride.phase != .idle)
                 }
                 if criterion != .fixture {
-                    Button("Живой поток") { run.live() }.disabled(!ready || run.videoBusy)
+                    Button("Живой поток") { run.live() }
+                        .disabled(!ready || run.videoBusy || run.ride.phase != .idle)
                 }
                 Button("Остановить видео") { Task { await run.stopVideo() } }
                     .disabled(
                         run.videoStopping
-                            || (!model.snapshot.projectionActive && !run.videoBusy
-                                && model.snapshot.videoState != .preparing)
+                            || (run.ride.phase == .idle && !run.requestedTestVideo && !run.videoBusy)
+                            || run.ride.phase == .stopping
                     )
                 if [.encoding, .recovery, .live, .lockLive].contains(criterion) {
-                    Toggle("Moving: 2 м/с (выкл. — idle)", isOn: Binding(get: { run.moving }, set: run.setMoving))
-                    Menu("Сцена живого потока") {
-                        Button("Простая") { run.setScene(.simple) }
-                        Button("Движущиеся полосы") { run.setScene(.stripes) }
-                        Button("Детализированная") { run.setScene(.detailed) }
+                    Group {
+                        Toggle("Moving: 2 м/с (выкл. — idle)", isOn: Binding(get: { run.moving }, set: run.setMoving))
+                        Menu("Сцена живого потока") {
+                            Button("Простая") { run.setScene(.simple) }
+                            Button("Движущиеся полосы") { run.setScene(.stripes) }
+                            Button("Детализированная") { run.setScene(.detailed) }
+                        }
                     }
+                    .disabled(run.ride.phase != .idle)
                 }
                 if [.control, .fixture, .live].contains(criterion) {
                     Menu("Обложка", systemImage: "photo") {

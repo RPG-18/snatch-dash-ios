@@ -26,7 +26,24 @@ extension DashConnectionServices {
                                 #if DEBUG && os(iOS)
                                     let ticket = acceptanceWire.ticket()
                                 #endif
-                                try await socket.send(packet, host: peer, port: 5000)
+                                do {
+                                    try await socket.send(packet, host: peer, port: 5000)
+                                } catch {
+                                    #if DEBUG && os(iOS)
+                                        if let ticket, !(error is CancellationError) {
+                                            if let transportError = error as? DashTransportError,
+                                                case let .systemCall(operation, code) = transportError
+                                            {
+                                                acceptanceWire.emit(
+                                                    .rtpSendFailed(operation: operation, code: code), ticket: ticket)
+                                            } else {
+                                                acceptanceWire.emit(
+                                                    .rtpSendFailed(operation: "other", code: nil), ticket: ticket)
+                                            }
+                                        }
+                                    #endif
+                                    throw error
+                                }
                                 #if DEBUG && os(iOS)
                                     if let ticket { acceptanceWire.count(.rtpTX, ticket: ticket) }
                                 #endif
@@ -64,7 +81,8 @@ extension DashConnectionServices {
                         stop: { await session.stopProjection() },
                         configure: { await session.updateCodecConfiguration($0) },
                         enqueue: { await session.enqueue($0) }
-                    )
+                    ),
+                    terminalFailure: { await session.terminalFailureReason() }
                 )
                 #if DEBUG && os(iOS)
                     var observedHandle = handle

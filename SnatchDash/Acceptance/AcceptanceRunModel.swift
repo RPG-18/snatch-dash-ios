@@ -35,18 +35,22 @@
         var share: Share?
 
         @ObservationIgnored private let connection: DashConnection
+        @ObservationIgnored let ride: DashRide
+        @ObservationIgnored private let journalRoot: URL
         @ObservationIgnored private var recorder: AcceptanceRecorder?
         @ObservationIgnored private var probe: Task<Void, Never>?
         private var videoAction: Task<Void, Never>?
-        @ObservationIgnored private var requestedTestVideo = false
+        private(set) var requestedTestVideo = false
         @ObservationIgnored private var shuttingDown = false
         @ObservationIgnored private let renderer = AcceptanceLiveSource()
-        @ObservationIgnored private lazy var journal = AcceptanceJournal { [weak self] _ in
+        @ObservationIgnored private lazy var journal = AcceptanceJournal(root: journalRoot) { [weak self] _ in
             Task { await self?.storageFailed() }
         }
 
-        init(connection: DashConnection) {
+        init(connection: DashConnection, ride: DashRide, journalRoot: URL = AcceptanceJournal.defaultRoot) {
             self.connection = connection
+            self.ride = ride
+            self.journalRoot = journalRoot
             _ = AcceptanceJournal.elapsedMilliseconds(at: .now)
         }
 
@@ -59,7 +63,7 @@
         }
 
         func begin(model: String, firmware: String, sim: SIM, conditions: String) async {
-            guard activeRun == nil, !busy else { return }
+            guard activeRun == nil, !busy, ride.phase == .idle else { return }
             busy = true
             defer { busy = false }
             let id = UUID()
@@ -74,6 +78,7 @@
                 activeRun = id
                 recorder = audit
                 await connection.setAcceptance(audit)
+                if activeRun == id, !shuttingDown { ride.setAcceptance(audit) }
                 await refresh()
             } catch { errorMessage() }
         }
@@ -96,7 +101,7 @@
         }
 
         func startAttempt(_ criterion: AcceptanceCriterion) {
-            guard !busy, let recorder else { return }
+            guard !busy, ride.phase == .idle, let recorder else { return }
             scope = recorder.begin(criterion)
         }
 
@@ -129,8 +134,21 @@
             recorder?.record(.signing, details: .init(signing: evidence), source: .external, scope: scope)
         }
 
-        func lockMarker() { recorder?.record(.locking, source: .operator) }
+        func canMarkLock(with snapshot: DashConnectionSnapshot) -> Bool {
+            guard !busy, scope?.task.isLock == true else { return false }
+            return ride.phase == .idle
+                || (ride.phase == .active && snapshot.videoState == .running
+                    && snapshot.projectionActive && snapshot.phase == .ready)
+        }
+
+        func lockMarker(with snapshot: DashConnectionSnapshot) {
+            guard canMarkLock(with: snapshot) else { return }
+            recorder?.record(.locking, source: .operator)
+        }
         func scene(active: Bool) { recorder?.record(active ? .foreground : .background) }
+        func scenePhase(_ phase: String) {
+            recorder?.record(.scenePhase, details: .init(codes: ["phase": phase]))
+        }
 
         func wan(sim: SIM) {
             guard !busy, sim != .unknown, probe == nil, let scope, scope.task == .recovery, let recorder else { return }
@@ -144,6 +162,15 @@
                 probing = false
                 probe = nil
             }
+        }
+
+        func canStartRide(with snapshot: DashConnectionSnapshot) -> Bool {
+            !busy && !videoBusy && !requestedTestVideo && scope?.task.isLock == true && ride.canStart(with: snapshot)
+        }
+
+        func startRide(with snapshot: DashConnectionSnapshot) {
+            guard canStartRide(with: snapshot), let scope else { return }
+            ride.startForAcceptance(scope)
         }
 
         func live() {
@@ -162,22 +189,27 @@
             guard !busy, !videoStopping else { return }
             videoStopping = true
             defer { videoStopping = false }
-            videoAction?.cancel()
-            await connection.stopProjection()
-            await videoAction?.value
-            requestedTestVideo = false
+            if ride.phase != .idle {
+                ride.stop()
+                await ride.waitUntilStopped()
+            } else {
+                videoAction?.cancel()
+                await connection.stopProjection()
+                await videoAction?.value
+                requestedTestVideo = false
+            }
             await refresh()
         }
 
         func setScene(_ scene: AcceptanceLiveSource.Scene) {
-            guard !busy, activeRun != nil else { return }
+            guard !busy, ride.phase == .idle, activeRun != nil else { return }
             renderer.setScene(scene)
             recorder?.record(
                 .sceneRequested, details: .init(codes: ["scene": String(describing: scene)]), source: .operator)
         }
 
         func setMoving(_ moving: Bool) {
-            guard !busy, activeRun != nil else { return }
+            guard !busy, ride.phase == .idle, activeRun != nil else { return }
             self.moving = moving
             renderer.setMoving(moving)
             recorder?.record(.sceneRequested, details: .init(counts: ["speedMS": moving ? 2 : 0]), source: .operator)
@@ -217,7 +249,7 @@
         }
 
         private func startVideo(_ start: @escaping @Sendable () async throws -> Void) {
-            guard !busy, !videoBusy, let recorder else { return }
+            guard !busy, !videoBusy, ride.phase == .idle, let recorder else { return }
             requestedTestVideo = true
             error = nil
             let scope = scope
@@ -242,10 +274,13 @@
         private func shutdown() async {
             probe?.cancel()
             videoAction?.cancel()
+            ride.stop(reason: .finish)
+            await ride.waitUntilStopped()
             if requestedTestVideo { await connection.stopProjection() }
             await probe?.value
             await videoAction?.value
             await connection.setAcceptance(nil)
+            ride.setAcceptance(nil)
             recorder?.seal()
             recorder = nil
             requestedTestVideo = false

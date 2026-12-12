@@ -36,11 +36,13 @@
 
         private static func append(_ attempt: AcceptanceEvaluation.Attempt, to lines: inout [String]) {
             guard let first = attempt.rows.first, let last = attempt.rows.last else { return }
+            let title = attempt.criterion.resultTitle(attempt.result)
             lines += [
-                "", "### Попытка `\(attempt.id)` — \(attempt.result.title) (`\(attempt.result.rawValue)`)",
+                "", "### Попытка `\(attempt.id)` — \(title) (`\(attempt.result.rawValue)`)",
                 "Интервал: \(utc(first.utc)) — \(utc(last.utc)); \(first.elapsedMs)–\(last.elapsedMs) мс процесса; seq \(first.seq)–\(last.seq).",
             ]
             if !attempt.missing.isEmpty { lines.append("Не хватает: \(attempt.missing.joined(separator: "; ")).") }
+            if let summary = rideSummary(attempt) { lines.append(summary) }
             lines.append("\n**Факты приложения:**")
             let machine = attempt.rows.filter {
                 $0.source == .app && $0.event != AcceptanceFact.sceneRequested.rawValue
@@ -55,11 +57,86 @@
                 lines += ["", "**Абзац для README (действие ревьюера: перенести после сверки):**"]
                 let notes = attempt.rows.compactMap { $0.details.observation?.note }.map(safe)
                 lines.append(
-                    "Блокировка iPhone без отладчика, живой поток. Итог наблюдения: \(attempt.result.title). "
+                    "Блокировка iPhone без отладчика, живой поток. Итог наблюдения: \(title). "
                         + (notes.isEmpty ? "Наблюдения не записаны. " : notes.joined(separator: "; ") + ". ")
                         + "Записи seq \(first.seq)–\(last.seq). Непрерывное фоновое исполнение не подтверждено этим экспериментом."
                 )
             }
+        }
+
+        static func rideSummary(_ attempt: AcceptanceEvaluation.Attempt) -> String? {
+            let rows = attempt.rows
+            let requested = AcceptanceFact.rideRequested.rawValue
+            guard attempt.criterion.isLock, rows.contains(where: { $0.event == requested }) else { return nil }
+            let incomplete = "Нет полного интервала проверки поездки"
+            guard let marker = rows.lastIndex(where: { $0.event == AcceptanceFact.locking.rawValue }),
+                let request = rows[..<marker].lastIndex(where: { $0.event == requested }),
+                let background = rows[(marker + 1)...].firstIndex(where: {
+                    $0.event == AcceptanceFact.background.rawValue
+                }),
+                let foreground = rows[(background + 1)...].firstIndex(where: {
+                    $0.event == AcceptanceFact.foreground.rawValue
+                })
+            else { return incomplete }
+            let startup = rows[(request + 1)..<marker]
+            guard let location = startup.firstIndex(where: { $0.event == AcceptanceFact.rideLocationStarted.rawValue }),
+                let live = startup[(location + 1)...].last(where: { $0.event == AcceptanceFact.liveStarted.rawValue }),
+                let session = live.sessionID, let stream = live.streamID,
+                !startup.contains(where: {
+                    $0.event == AcceptanceFact.rideStopped.rawValue
+                        || ($0.seq > live.seq && disrupted($0, session: session, stream: stream))
+                })
+            else { return incomplete }
+            let begin = Int64(rows[background].elapsedMs)
+            let end = Int64(rows[foreground].elapsedMs)
+            guard end >= begin else { return incomplete }
+
+            let fix = startup[(location + 1)...].contains { $0.event == AcceptanceFact.rideFirstFix.rawValue }
+            let changed = rows[(marker + 1)..<foreground].contains { disrupted($0, session: session, stream: stream) }
+            let exchange = rideExchange(rows, session: session, stream: stream, from: begin, until: end)
+            return "Фон: \(end - begin) мс. Замер геопозиции до маркера: \(fix ? "есть" : "нет"). "
+                + "\(exchange). "
+                + (changed ? "Записан разрыв или смена потока. " : "Разрыв или смена потока не записаны. ")
+                + "Локальные данные, не подтверждение изображения"
+        }
+
+        private static func disrupted(_ row: AcceptanceEvent, session: UUID, stream: UUID) -> Bool {
+            switch AcceptanceFact(rawValue: row.event) {
+            case .rideStopped: return true
+            case .liveStarted: return row.sessionID != session || row.streamID != stream
+            case .sessionFailure, .sessionEnded, .sessionClosing, .sessionClosed, .liveStopped, .liveFailed,
+                .videoFailure,
+                .rtpSendFailed:
+                return row.sessionID == session
+            default: return false
+            }
+        }
+
+        private static func rideExchange(
+            _ rows: [AcceptanceEvent], session: UUID, stream: UUID, from begin: Int64, until end: Int64
+        ) -> String {
+            var windows = 0
+            var rtpWindows = 0
+            var tx: Int64 = 0
+            var rx: Int64 = 0
+            var rtp: Int64 = 0
+            for row in rows
+            where row.event == AcceptanceFact.traffic.rawValue
+                && row.sessionID == session && row.streamID == stream && row.details.flags["partial"] == false
+            {
+                let counts = row.details.counts
+                guard let first = counts["firstMs"], let last = counts["lastMs"],
+                    first >= begin, last >= first, last < end
+                else { continue }
+                windows += 1
+                tx += counts["controlTX", default: 0]
+                rx += counts["controlRX", default: 0]
+                let packets = counts["rtpTX", default: 0]
+                rtp += packets
+                if packets > 0 { rtpWindows += 1 }
+            }
+            guard windows > 0 else { return "Нет полных окон обмена в фоне" }
+            return "controlTX \(tx), controlRX \(rx), rtpTX \(rtp); секундных окон с RTP: \(rtpWindows) из \(windows)"
         }
 
         static func describe(_ row: AcceptanceEvent, criterion: AcceptanceCriterion? = nil) -> String {

@@ -44,6 +44,7 @@ actor RTPStream {
     private var senderTask: Task<Void, Never>?
     private var closed = false
     private var transportClosed = false
+    private(set) var terminalFailure: RTPStreamFailure?
 
     init(
         sequenceNumber: UInt16 = .random(in: .min ... .max),
@@ -133,7 +134,9 @@ actor RTPStream {
                     if !closed, !Task.isCancelled {
                         closed = true
                         waiting.removeAll(keepingCapacity: false)
-                        failureContinuation.yield(.sendFailed(String(describing: error)))
+                        let failure = RTPStreamFailure.sendFailed(String(describing: error))
+                        terminalFailure = failure
+                        failureContinuation.yield(failure)
                         failureContinuation.finish()
                     }
                     await closeTransportOnce()

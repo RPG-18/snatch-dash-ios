@@ -20,6 +20,8 @@
         case handshaking
         case navEntryCompleted
         case projection(active: Bool)
+        case sessionFailure(K1GSessionError)
+        case rtpSendFailed(operation: String, code: Int32?)
         case buttonReceived(code: UInt8)
         case buttonAcknowledged(code: UInt8)
         case artworkRequested(revision: UInt64, marker: AcceptanceArtworkMarker)

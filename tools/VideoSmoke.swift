@@ -277,7 +277,7 @@ struct VideoSmoke {
                 }
                 continuation.onTermination = { _ in forward.cancel() }
                 return stream
-            }, setTrafficPaused: { gate.setPaused($0) }, updateMedia: { await session.updateMedia($0, requireProjection: true) }, video: DashVideoDestination(start: { try await session.startProjection() }, stop: { await session.stopProjection() }, configure: { await session.updateCodecConfiguration($0) }, enqueue: { await session.enqueue($0) }))
+            }, setTrafficPaused: { gate.setPaused($0) }, updateMedia: { await session.updateMedia($0, requireProjection: true) }, video: DashVideoDestination(start: { try await session.startProjection() }, stop: { await session.stopProjection() }, configure: { await session.updateCodecConfiguration($0) }, enqueue: { await session.enqueue($0) }), terminalFailure: { await session.terminalFailureReason() })
             let connection = DashConnection(services: DashConnectionServices(join: { _,_ in }, link: { _ in link }, open: { _ in handle }))
             let observation = Task {
                 for await state in await connection.updates() {

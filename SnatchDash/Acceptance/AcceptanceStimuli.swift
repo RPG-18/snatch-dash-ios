@@ -8,24 +8,6 @@
     import UniformTypeIdentifiers
     import os
 
-    private func acceptanceBitmapInfo(_ alpha: CGImageAlphaInfo) -> UInt32 {
-        CGBitmapInfo.byteOrder32Little.rawValue | alpha.rawValue
-    }
-
-    private func acceptanceText(_ text: String, size: CGFloat) -> CTLine {
-        CTLineCreateWithAttributedString(
-            NSAttributedString(
-                string: text,
-                attributes: [
-                    NSAttributedString.Key(rawValue: kCTFontAttributeName as String):
-                        CTFontCreateWithName("Menlo-Bold" as CFString, size, nil),
-                    NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String):
-                        CGColor(gray: 1, alpha: 1),
-                ]
-            ) as CFAttributedString
-        )
-    }
-
     enum AcceptanceCover: Sendable, Equatable {
         case a, b
 
@@ -41,7 +23,7 @@
             guard
                 let context = CGContext(
                     data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
-                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: acceptanceBitmapInfo(.noneSkipFirst)
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: DashFrameDrawing.bitmapInfo(.noneSkipFirst)
                 )
             else { throw AcceptanceStimulusError.artwork }
             if self == .a {
@@ -51,7 +33,7 @@
             }
             context.fill(CGRect(x: 0, y: 0, width: side, height: side))
             let letter = self == .a ? "A" : "B"
-            let line = acceptanceText(letter, size: 130)
+            let line = DashFrameDrawing.text(letter, size: 130)
             let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
             context.textPosition = CGPoint(x: CGFloat(side) / 2 - bounds.midX, y: CGFloat(side) / 2 - bounds.midY)
             CTLineDraw(line, context)
@@ -69,7 +51,12 @@
         }
     }
 
-    final class AcceptanceLiveSource: Sendable {
+    protocol AcceptanceLiveRendering: Sendable {
+        var source: DashFrameSource { get }
+        func bind(streamID: UUID)
+    }
+
+    final class AcceptanceLiveSource: AcceptanceLiveRendering {
         enum Scene: String, Sendable, CaseIterable {
             case simple, stripes, detailed
         }
@@ -105,20 +92,15 @@
                 $0.frameNumber += 1
                 return $0
             }
-            guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
-                throw AcceptanceStimulusError.liveFrame
+            try DashFrameDrawing.withContext(buffer) { context, base in
+                render(settings, in: context, base: base, rowBytes: CVPixelBufferGetBytesPerRow(buffer))
             }
-            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-            let width = CVPixelBufferGetWidth(buffer)
-            let height = CVPixelBufferGetHeight(buffer)
-            let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
-            guard let base = CVPixelBufferGetBaseAddress(buffer),
-                let context = CGContext(
-                    data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: rowBytes,
-                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: acceptanceBitmapInfo(.premultipliedFirst)
-                )
-            else { throw AcceptanceStimulusError.liveFrame }
+            return true
+        }
 
+        private func render(_ settings: Settings, in context: CGContext, base: UnsafeMutableRawPointer, rowBytes: Int) {
+            let width = context.width
+            let height = context.height
             switch settings.scene {
             case .simple:
                 context.setFillColor(red: 0.12, green: 0.39, blue: 0.27, alpha: 1)
@@ -147,15 +129,14 @@
             context.setFillColor(gray: 0.03, alpha: 1)
             context.fill(CGRect(x: 16, y: 52, width: 334, height: 194))
             context.textPosition = CGPoint(x: 28, y: 196)
-            CTLineDraw(acceptanceText("LIVE \(settings.streamLabel)", size: 36), context)
+            CTLineDraw(DashFrameDrawing.text("LIVE \(settings.streamLabel)", size: 36), context)
             context.textPosition = CGPoint(x: 28, y: 90)
-            CTLineDraw(acceptanceText(String(settings.frameNumber), size: 84), context)
-            return true
+            CTLineDraw(DashFrameDrawing.text(String(settings.frameNumber), size: 84), context)
         }
     }
 
     enum AcceptanceStimulusError: LocalizedError, Equatable {
-        case fixtureUnavailable, fixtureChecksum, fixtureStructure, artwork, liveFrame
+        case fixtureUnavailable, fixtureChecksum, fixtureStructure, artwork
 
         var errorDescription: String? {
             switch self {
@@ -163,7 +144,6 @@
             case .fixtureChecksum: "Не совпала контрольная сумма SHA-256 эталона H.264."
             case .fixtureStructure: "Неверная структура кадров эталона H.264."
             case .artwork: "Не удалось создать JPEG для проверки обложки."
-            case .liveFrame: "Не удалось нарисовать живой кадр приёмки."
             }
         }
     }

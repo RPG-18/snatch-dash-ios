@@ -3,15 +3,17 @@
     import os
 
     enum AcceptanceFact: String, Sendable {
-        case attemptStarted, observation, blocker, signing, wan, locking, background, foreground
+        case attemptStarted, observation, blocker, signing, wan, locking, background, foreground, scenePhase
         case connectRequested, disconnectRequested, joinRequested, joinSucceeded, joinFailed
         case linkMatched, linkUnconfirmed, linkChanged, foregroundCheck, foregroundLinkMatched
         case sessionOpening, sessionOpenFailed, sessionOpened, sessionClosing, sessionClosed, sessionEnded
+        case sessionFailure, rtpSendFailed, videoFailure
         case handshaking, navEntryCompleted, ready, projectionStarted, projectionStopped, stopRequested
         case deadline, retry, retryExhausted, failure
         case buttonReceived, buttonAcknowledged, artworkRequested, artworkCompleted, artworkCancelled, traffic
         case fixtureStarted, fixtureStopped, fixtureFailed, liveStarted, liveStopped, liveFailed
         case requestedProfile, codecFormat, encodedSample, stimulusError, sceneRequested
+        case rideRequested, rideLocationStarted, rideFirstFix, rideStopped
     }
 
     /// The same recorder is shared by the app owner and the production callbacks. The lock only
@@ -97,6 +99,12 @@
             case .handshaking: (event, details) = (.handshaking, .init())
             case .navEntryCompleted: (event, details) = (.navEntryCompleted, .init())
             case .projection(let active): (event, details) = (active ? .projectionStarted : .projectionStopped, .init())
+            case .sessionFailure(let failure):
+                (event, details) = (.sessionFailure, .init(codes: ["reason": sessionFailureReason(failure)]))
+            case .rtpSendFailed(let operation, let code):
+                var failure = AcceptanceEvent.Details(codes: ["operation": operation])
+                failure.counts["errno"] = code.map(Int64.init)
+                (event, details) = (.rtpSendFailed, failure)
             case .buttonReceived(let code): (event, details) = (.buttonReceived, .init(counts: ["code": Int64(code)]))
             case .buttonAcknowledged(let code):
                 (event, details) = (.buttonAcknowledged, .init(counts: ["code": Int64(code)]))
@@ -123,6 +131,20 @@
             record(event, session: session, details: details, checkpoint: event != .traffic)
         }
 
+        private func sessionFailureReason(_ failure: K1GSessionError) -> String {
+            switch failure {
+            case .alreadyRun: "alreadyRun"
+            case .closed: "closed"
+            case .authenticationTimedOut: "authenticationTimedOut"
+            case .authenticationRejected: "authenticationRejected"
+            case .invalidPeer: "invalidPeer"
+            case .watchdogTimedOut: "watchdogTimedOut"
+            case .projectionNotReady: "projectionNotReady"
+            case .transport: "transport"
+            case .protocolFailure: "protocolFailure"
+            }
+        }
+
         private func artwork(revision: UInt64, marker: AcceptanceArtworkMarker) -> AcceptanceEvent.Details {
             .init(counts: ["revision": Int64(clamping: revision)], codes: ["cover": String(describing: marker)])
         }
@@ -131,6 +153,11 @@
             switch fact {
             case .started: startStream(.liveStarted, session: session, stream: stream)
             case .ended(let failed): endStream(failed ? .liveFailed : .liveStopped, session: session, stream: stream)
+            case .failure(let stage, let reason, let status, let operation):
+                var details = AcceptanceEvent.Details(codes: ["stage": stage, "reason": reason])
+                details.codes["operation"] = operation
+                details.counts["status"] = status.map(Int64.init)
+                record(.videoFailure, session: session, stream: stream, details: details)
             case .profileRequested(let fps, let bitrate, let ptsMs):
                 record(
                     .requestedProfile, session: session, stream: stream,

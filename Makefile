@@ -42,7 +42,7 @@ build:
 	xcodebuild -quiet -project SnatchDash.xcodeproj -scheme SnatchDash -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES build
 
 test:
-	xcodebuild -quiet -project SnatchDash.xcodeproj -scheme SnatchDash -configuration Debug -destination '$(TEST_DESTINATION)' -derivedDataPath build CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+	xcodebuild -quiet -project SnatchDash.xcodeproj -scheme SnatchDash -configuration Debug -destination '$(TEST_DESTINATION)' -derivedDataPath build CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
 
 # Keep checks ahead of the build even when make is invoked with -j.
 ci: check

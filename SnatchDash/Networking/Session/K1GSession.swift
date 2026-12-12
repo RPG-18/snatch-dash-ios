@@ -224,6 +224,8 @@ actor K1GSession: DashSessionService {
         stateStream
     }
 
+    func terminalFailureReason() -> String? { failure?.localizedDescription }
+
     func run() async throws {
         guard !hasRun else { throw K1GSessionError.alreadyRun }
         guard acceptingCommands else { throw K1GSessionError.closed }
@@ -549,7 +551,12 @@ actor K1GSession: DashSessionService {
             switch await rtpStream.enqueue(accessUnit) {
             case .accepted: return .accepted
             case .queueFull: return .queueFull
-            case .closed: return .closed
+            case .closed:
+                // The producer can see the closed RTP queue before its watcher sees the failure.
+                if let failure = await rtpStream.terminalFailure {
+                    handleRTPFailure(failure, stream: rtpStream)
+                }
+                return .closed
             }
         case .closing, .closed, .failed:
             return .closed
@@ -1447,6 +1454,11 @@ actor K1GSession: DashSessionService {
     private func recordFailure(_ error: K1GSessionError) {
         guard failure == nil else { return }
         failure = error
+        #if DEBUG && os(iOS)
+            if let audit = acceptanceWire, let ticket = audit.ticket() {
+                audit.emit(.sessionFailure(error), ticket: ticket)
+            }
+        #endif
         acceptingCommands = false
         let reason = error.localizedDescription
         setState(.failed(reason))

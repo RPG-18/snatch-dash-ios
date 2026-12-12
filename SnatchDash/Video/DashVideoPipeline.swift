@@ -26,7 +26,21 @@ import Foundation
         case profileRequested(fps: Int, bitrate: Int, ptsMs: Int64)
         case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
         case sample(Sample)
+        case failure(stage: String, reason: String, status: Int32?, operation: String?)
         case ended(failed: Bool)
+
+        static func diagnosticFailure(stage: String, error: any Error) -> Self {
+            switch error as? DashVideoError {
+            case .codec(let operation, let status):
+                .failure(stage: stage, reason: "codec", status: status, operation: operation)
+            case .invalidOutput:
+                .failure(stage: stage, reason: "invalidOutput", status: nil, operation: nil)
+            case .destinationUnavailable:
+                .failure(stage: stage, reason: "destinationUnavailable", status: nil, operation: nil)
+            case nil:
+                .failure(stage: stage, reason: "other", status: nil, operation: nil)
+            }
+        }
     }
 
     private struct AcceptanceVideoDiagnostics {
@@ -302,11 +316,13 @@ actor DashVideoPipeline {
 
     private func prepare(id: UUID) async throws {
         guard let current = run, current.id == id else { throw CancellationError() }
+        var stage = "encoderPrepare"
         do {
             await stateChanged(.preparing)
             try check(id: id)
             try await current.encoder.prepare()
             try check(id: id)
+            stage = "projectionStart"
             try await destination.start()
             try check(id: id)
             run?.origin = timing.now()
@@ -323,6 +339,11 @@ actor DashVideoPipeline {
             consumer = Task { await self.consume(id: id, encoder: current.encoder) }
         } catch {
             if run?.id == id {
+                #if DEBUG && os(iOS)
+                    if !(error is CancellationError) {
+                        run?.acceptance?.emit(.diagnosticFailure(stage: stage, error: error))
+                    }
+                #endif
                 beginTeardown(failure: error is CancellationError ? nil : error.localizedDescription)
             }
             throw error
@@ -407,6 +428,9 @@ actor DashVideoPipeline {
             }
         } catch {
             guard run?.id == id, schedulerRevision == revision, !Task.isCancelled else { return }
+            #if DEBUG && os(iOS)
+                run?.acceptance?.emit(.diagnosticFailure(stage: "produce", error: error))
+            #endif
             beginTeardown(failure: error.localizedDescription)
         }
     }
@@ -423,9 +447,15 @@ actor DashVideoPipeline {
                 await encoder.acknowledge(frame.id)
             }
             guard run?.id == id, !Task.isCancelled else { return }
+            #if DEBUG && os(iOS)
+                run?.acceptance?.emit(.failure(stage: "consume", reason: "outputEnded", status: nil, operation: nil))
+            #endif
             beginTeardown(failure: DashVideoError.invalidOutput("Поток энкодера завершён").localizedDescription)
         } catch {
             guard run?.id == id, !Task.isCancelled else { return }
+            #if DEBUG && os(iOS)
+                run?.acceptance?.emit(.diagnosticFailure(stage: "consume", error: error))
+            #endif
             beginTeardown(failure: error.localizedDescription)
         }
     }

@@ -73,6 +73,25 @@
             #expect(result.last?.missing.contains(where: { $0.contains("Измерены SPS") }) == true)
         }
 
+        @Test func failureFactsPreserveCauseWithoutTransportDetails() async throws {
+            let events = try await withRun { journal, recorder in
+                _ = recorder.begin(.lockLive)
+                let session = UUID()
+                let stream = UUID()
+                recorder.startStream(.liveStarted, session: session, stream: stream)
+                recorder.wire(.sessionFailure(.transport("private peer address")), session: session)
+                recorder.wire(.rtpSendFailed(operation: "sendto", code: 65), session: session)
+                recorder.video(
+                    .failure(stage: "consume", reason: "destinationUnavailable", status: nil, operation: nil),
+                    session: session, stream: stream)
+                return try await journal.snapshot(runID: recorder.runID).events
+            }
+            #expect(events.first(where: { $0.event == "sessionFailure" })?.details.codes["reason"] == "transport")
+            #expect(events.first(where: { $0.event == "rtpSendFailed" })?.details.counts["errno"] == 65)
+            #expect(events.first(where: { $0.event == "videoFailure" })?.details.codes["stage"] == "consume")
+            #expect(!events.description.contains("private peer address"))
+        }
+
         @Test func negativeObservationSurvivesEditsInTheSameAttempt() async throws {
             let result = try await withRun { journal, recorder in
                 _ = recorder.begin(.fixture)
@@ -82,6 +101,243 @@
                 return try await evaluation(journal, recorder).attempts(for: .fixture)
             }
             #expect(result.last?.result == .failed)
+        }
+
+        @Test(arguments: [AcceptanceCriterion.lockNetwork, .lockLive])
+        func rideSummaryCountsOnlyOriginalPairInLatestLockInterval(_ criterion: AcceptanceCriterion) throws {
+            let session = UUID()
+            let stream = UUID()
+            let recoveredSession = UUID()
+            let recoveredStream = UUID()
+            let attempt = try rideAttempt(
+                rideStartup(session: session, stream: stream) + [
+                    .init(.rideFirstFix, at: 400),
+                    .init(.locking, at: 600),
+                    .init(.background, at: 1_000),
+                    .traffic(at: 2_000, packets: 1_100...1_500, session: session, stream: stream, rtp: 11),
+                    .init(.foreground, at: 2_700),
+                    .init(.locking, at: 4_000),
+                    .init(.background, at: 5_000),
+                    .init(.background, at: 5_100),
+                    .traffic(at: 5_400, packets: 4_999...5_200, session: session, stream: stream, rtp: 12),
+                    .traffic(at: 6_000, packets: 5_000...5_999, session: session, stream: stream, rtp: 5),
+                    .traffic(
+                        at: 6_900, packets: 6_200...6_800, session: session, stream: stream, rtp: 13, partial: true),
+                    .traffic(
+                        at: 6_950, packets: 6_400...6_900, session: session, stream: stream, rtp: 17, partial: nil),
+                    .init(.liveStarted, at: 7_000, session: recoveredSession, stream: recoveredStream),
+                    .traffic(
+                        at: 8_000, packets: 7_100...7_600, session: recoveredSession, stream: recoveredStream, rtp: 7),
+                    .traffic(at: 8_100, packets: 7_200...7_500, session: session, stream: recoveredStream, rtp: 14),
+                    .traffic(at: 8_200, packets: 7_300...7_700, session: recoveredSession, stream: stream, rtp: 15),
+                    .init(.foreground, at: 9_000),
+                    .traffic(at: 9_100, packets: 8_999...9_000, session: session, stream: stream, rtp: 16),
+                    .init(.foreground, at: 10_000),
+                ], criterion: criterion)
+
+            let summary = try #require(AcceptanceReport.rideSummary(attempt))
+            #expect(summary.contains("Фон: 4000 мс."))
+            #expect(summary.contains("Замер геопозиции до маркера: есть"))
+            #expect(summary.contains("controlTX 3, controlRX 2, rtpTX 5; секундных окон с RTP: 1 из 1"))
+            #expect(summary.contains("Записан разрыв или смена потока"))
+            #expect(summary.contains("Локальные данные, не подтверждение изображения"))
+        }
+
+        @Test func rideSummaryCountsDelayedWindowByPacketTimeAndDistinguishesControlOnlyWindow() throws {
+            let session = UUID()
+            let stream = UUID()
+            let attempt = try rideAttempt(
+                rideStartup(session: session, stream: stream) + [
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                    .init(.rideFirstFix, at: 1_200),
+                    .traffic(at: 2_000, packets: 1_300...1_900, session: session, stream: stream, rtp: 0),
+                    .init(.sessionClosed, at: 2_100, session: UUID()),
+                    .init(.foreground, at: 3_000),
+                    .traffic(at: 3_200, packets: 2_100...2_900, session: session, stream: stream, rtp: 5),
+                    .init(.liveStopped, at: 3_500, session: session, stream: stream),
+                ])
+
+            let summary = try #require(AcceptanceReport.rideSummary(attempt))
+            #expect(summary.contains("Замер геопозиции до маркера: нет"))
+            #expect(summary.contains("controlTX 6, controlRX 4, rtpTX 5; секундных окон с RTP: 1 из 2"))
+            #expect(summary.contains("Разрыв или смена потока не записаны"))
+            #expect(summary.contains("Локальные данные, не подтверждение изображения"))
+        }
+
+        @Test(arguments: [true, false])
+        func rideSummaryDoesNotReportZeroTrafficWithoutCompleteWindows(includesPartialWindow: Bool) throws {
+            let session = UUID()
+            let stream = UUID()
+            var rows =
+                rideStartup(session: session, stream: stream) + [
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                ]
+            if includesPartialWindow {
+                rows.append(
+                    .traffic(at: 2_100, packets: 1_500...2_000, session: session, stream: stream, rtp: 5, partial: true)
+                )
+            }
+            rows.append(.init(.foreground, at: 3_000))
+
+            let attempt = try rideAttempt(rows)
+            let summary = try #require(AcceptanceReport.rideSummary(attempt))
+            #expect(summary.contains("Нет полных окон обмена в фоне"))
+            #expect(!summary.contains("rtpTX"))
+            #expect(summary.contains("Локальные данные, не подтверждение изображения"))
+        }
+
+        @Test(arguments: [
+            AcceptanceFact.rideStopped, .sessionEnded, .sessionClosing, .sessionClosed, .liveStopped, .liveFailed,
+            .videoFailure, .rtpSendFailed, .liveStarted,
+        ])
+        func rideSummaryFlagsDisruptionBetweenMarkerAndBackground(_ fact: AcceptanceFact) throws {
+            let session = UUID()
+            let stream = UUID()
+            let disruption: RideReportRow
+            switch fact {
+            case .rideStopped: disruption = .init(fact, at: 900)
+            case .liveStarted: disruption = .init(fact, at: 900, session: session, stream: UUID())
+            default: disruption = .init(fact, at: 900, session: session, stream: stream)
+            }
+            let attempt = try rideAttempt(
+                rideStartup(session: session, stream: stream) + [
+                    .init(.locking, at: 700),
+                    disruption,
+                    .init(.background, at: 1_000),
+                    .init(.foreground, at: 3_000),
+                ])
+
+            let summary = try #require(AcceptanceReport.rideSummary(attempt))
+            #expect(summary.contains("Записан разрыв или смена потока"))
+        }
+
+        @Test(arguments: [false, true])
+        func rideSummaryCountsSessionFailureBeforeDelayedEnd(matchesSession: Bool) throws {
+            let session = UUID()
+            let stream = UUID()
+            let failed = matchesSession ? session : UUID()
+            let attempt = try rideAttempt(
+                rideStartup(session: session, stream: stream) + [
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                    .init(.sessionFailure, at: 2_000, session: failed),
+                    .init(.foreground, at: 3_000),
+                    .init(.sessionEnded, at: 3_100, session: session),
+                ])
+            let summary = try #require(AcceptanceReport.rideSummary(attempt))
+            #expect(summary.contains("Записан разрыв или смена потока") == matchesSession)
+        }
+
+        @Test func rideSummaryDoesNotFallBackToEarlierMarkerWhenLatestHasNoForeground() throws {
+            let attempt = try rideAttempt(
+                rideStartup(session: UUID(), stream: UUID()) + [
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                    .init(.foreground, at: 2_000),
+                    .init(.locking, at: 2_500),
+                    .init(.background, at: 3_000),
+                ])
+
+            #expect(AcceptanceReport.rideSummary(attempt) == "Нет полного интервала проверки поездки")
+        }
+
+        @Test func rideSummaryDoesNotBorrowStartupFromBeforeLatestRequest() throws {
+            let attempt = try rideAttempt(
+                rideStartup(session: UUID(), stream: UUID()) + [
+                    .init(.rideStopped, at: 500),
+                    .init(.rideRequested, at: 600),
+                    .init(.rideLocationStarted, at: 650),
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                    .init(.foreground, at: 3_000),
+                ])
+
+            #expect(AcceptanceReport.rideSummary(attempt) == "Нет полного интервала проверки поездки")
+        }
+
+        @Test func rideSummaryDoesNotDescribeOrdinaryLiveProjectionOrOtherCriteria() throws {
+            let rows =
+                rideStartup(session: UUID(), stream: UUID()) + [
+                    .init(.locking, at: 700),
+                    .init(.background, at: 1_000),
+                    .init(.foreground, at: 3_000),
+                ]
+            let otherCriterion = try rideAttempt(rows, criterion: .live)
+            let ordinaryLive = try rideAttempt(Array(rows.dropFirst(2)))
+
+            #expect(AcceptanceReport.rideSummary(otherCriterion) == nil)
+            #expect(AcceptanceReport.rideSummary(ordinaryLive) == nil)
+        }
+
+        private struct RideReportRow: Encodable {
+            private static let process = UUID()
+            private static let run = UUID()
+
+            let schemaVersion = 1
+            var seq = 0
+            let utc = Date(timeIntervalSinceReferenceDate: 0)
+            let elapsedMs: Int
+            let processID = RideReportRow.process
+            let runID = RideReportRow.run
+            var attemptID: UUID?
+            var taskIDs: [String] = []
+            let source: AcceptanceEvent.Source
+            let event: String
+            let details: AcceptanceEvent.Details
+            let sessionID: UUID?
+            let streamID: UUID?
+
+            init(
+                _ fact: AcceptanceFact, at elapsedMs: Int, session: UUID? = nil, stream: UUID? = nil,
+                details: AcceptanceEvent.Details = .init()
+            ) {
+                self.elapsedMs = elapsedMs
+                source = fact == .locking || fact == .rideRequested ? .operator : .app
+                event = fact.rawValue
+                self.details = details
+                sessionID = session
+                streamID = stream
+            }
+
+            static func traffic(
+                at elapsedMs: Int, packets: ClosedRange<Int64>, session: UUID, stream: UUID, rtp: Int64,
+                partial: Bool? = false
+            ) -> Self {
+                .init(
+                    .traffic, at: elapsedMs, session: session, stream: stream,
+                    details: .init(
+                        flags: partial.map { ["partial": $0] } ?? [:],
+                        counts: [
+                            "firstMs": packets.lowerBound, "lastMs": packets.upperBound,
+                            "controlTX": 3, "controlRX": 2, "rtpTX": rtp,
+                        ]))
+            }
+        }
+
+        private func rideStartup(session: UUID, stream: UUID) -> [RideReportRow] {
+            [
+                .init(.rideRequested, at: 100),
+                .init(.rideLocationStarted, at: 200),
+                .init(.liveStarted, at: 300, session: session, stream: stream),
+            ]
+        }
+
+        private func rideAttempt(
+            _ rows: [RideReportRow], criterion: AcceptanceCriterion = .lockLive
+        ) throws -> AcceptanceEvaluation.Attempt {
+            let id = UUID()
+            let fixture = rows.enumerated().map { index, row in
+                var row = row
+                row.seq = index + 1
+                row.attemptID = id
+                row.taskIDs = [criterion.rawValue]
+                return row
+            }
+            let data = try JSONEncoder().encode(fixture)
+            let events = try JSONDecoder().decode([AcceptanceEvent].self, from: data)
+            return .init(criterion: criterion, id: id, rows: events, result: .incomplete, missing: [])
         }
 
         private func withRun<T>(
