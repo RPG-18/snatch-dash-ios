@@ -5,7 +5,7 @@ defaultThinkingLevel: medium
 modelRoles:
   default: openai-codex/gpt-6.2-sol:medium
   task: "@default"
-  plan: openai-codex/gpt-6.2-astra:high
+  plan: openai-codex/gpt-6.3-astra:high
   slow: "@plan"
   advisor: "@slow"
   smol: openai-codex/gpt-6-luna:medium
