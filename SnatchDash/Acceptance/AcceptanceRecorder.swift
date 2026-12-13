@@ -12,7 +12,8 @@
         case deadline, retry, retryExhausted, failure
         case buttonReceived, buttonAcknowledged, artworkRequested, artworkCompleted, artworkCancelled, traffic
         case fixtureStarted, fixtureStopped, fixtureFailed, liveStarted, liveStopped, liveFailed
-        case requestedProfile, codecFormat, encodedSample, stimulusError, sceneRequested
+        case encoderRequested, encoderSelected, requestedProfile, codecFormat, encodedSample
+        case stimulusError, sceneRequested
         case rideRequested, rideLocationStarted, rideFirstFix, rideStopped
         case backgroundDiagnostics
     }
@@ -263,6 +264,13 @@
             case .backgroundSample(let stage, let tickDelay):
                 backgroundSample(stage, tickDelay: tickDelay)
             case .started: startStream(.liveStarted, session: session, stream: stream)
+            case .encoderRequested(let softwareOnly):
+                record(
+                    .encoderRequested, session: session, stream: stream,
+                    details: .init(codes: ["mode": softwareOnly ? "software" : "automatic"]))
+            case .encoderSelected(let hardwareAccelerated):
+                let mode = hardwareAccelerated.map { $0 ? "hardware" : "software" } ?? "unknown"
+                record(.encoderSelected, session: session, stream: stream, details: .init(codes: ["mode": mode]))
             case .ended(let failed): endStream(failed ? .liveFailed : .liveStopped, session: session, stream: stream)
             case .failure(let stage, let reason, let status, let operation):
                 var details = AcceptanceEvent.Details(codes: ["stage": stage, "reason": reason])

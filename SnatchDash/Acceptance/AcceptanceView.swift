@@ -234,6 +234,12 @@
                         .disabled(!ready || run.videoBusy || run.ride.phase != .idle)
                 }
                 if criterion != .fixture {
+                    if #available(iOS 17.4, *) {
+                        let selection = Binding(get: { run.softwareEncoder }, set: run.setSoftwareEncoder)
+                        Toggle("Программный H.264", isOn: selection)
+                            .accessibilityHint("Для следующего живого потока или поездки. Не влияет на эталон.")
+                            .disabled(!run.canChangeEncoder)
+                    }
                     Button("Живой поток") { run.live() }
                         .disabled(!ready || run.videoBusy || run.ride.phase != .idle)
                 }

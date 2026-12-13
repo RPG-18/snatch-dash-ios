@@ -351,6 +351,37 @@ struct DashVideoEncoderTests {
         }
 
         #if os(iOS)
+            @available(iOS 17.4, *)
+            @Test func softwareOnlyEncodesAnIDRWithoutHardware() async throws {
+                enum ModeFact: Equatable, Sendable {
+                    case requestedSoftware(Bool)
+                    case selectedHardware(Bool?)
+                }
+
+                let encoder = DashVideoEncoder(softwareOnly: true)
+                let modes = OSAllocatedUnfairLock<[ModeFact]>(initialState: [])
+                encoder.setAcceptanceSink { fact in
+                    switch fact {
+                    case .encoderRequested(let software): modes.withLock { $0.append(.requestedSoftware(software)) }
+                    case .encoderSelected(let hardware): modes.withLock { $0.append(.selectedHardware(hardware)) }
+                    default: break
+                    }
+                }
+                try await withEncoder(encoder) { encoder in
+                    let observed = modes.withLock { $0 }
+                    #expect(observed.count == 2 && observed.first == .requestedSoftware(true))
+                    // Simulator can decline to report the backend even though it accepts the software-only session.
+                    let selected = try #require(observed.last)
+                    #expect(selected == .selectedHardware(false) || selected == .selectedHardware(nil))
+                    try #require(
+                        await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1))
+                    var iterator = encoder.output.makeAsyncIterator()
+                    let frame = try #require(await iterator.next())
+                    #expect(frame.accessUnit.isKeyFrame)
+                    #expect(!frame.configuration.isEmpty)
+                }
+            }
+
             @Test func detachingOutputObserverDoesNotDiscardPendingFrame() async throws {
                 let pending = PendingCallbacks()
                 let encoder = DashVideoEncoder(encodeFrame: { _, _, timestamp, _, flags, callback in
@@ -362,7 +393,7 @@ struct DashVideoEncoderTests {
                     let count = observeOutput(encoder)
                     try #require(
                         await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1))
-                    encoder.setAcceptanceOutput(nil)
+                    encoder.setAcceptanceSink(nil)
                     try pending.complete(index: 0)
                     var iterator = encoder.output.makeAsyncIterator()
                     let frame = try #require(await iterator.next())
@@ -373,7 +404,9 @@ struct DashVideoEncoderTests {
 
             private func observeOutput(_ encoder: DashVideoEncoder) -> OSAllocatedUnfairLock<Int> {
                 let count = OSAllocatedUnfairLock(initialState: 0)
-                encoder.setAcceptanceOutput { count.withLock { $0 += 1 } }
+                encoder.setAcceptanceSink { fact in
+                    if case .backgroundSample(.encodedAU, _) = fact { count.withLock { $0 += 1 } }
+                }
                 return count
             }
         #endif

@@ -23,6 +23,8 @@ import Foundation
         }
 
         case started
+        case encoderRequested(softwareOnly: Bool)
+        case encoderSelected(hardwareAccelerated: Bool?)
         case backgroundSample(AcceptanceBackgroundStage, tickDelay: Duration? = nil)
         case profileRequested(fps: Int, bitrate: Int, ptsMs: Int64)
         case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
@@ -303,9 +305,7 @@ actor DashVideoPipeline {
                 acceptanceDiagnostics.bind(id)
                 let sink = acceptanceDiagnostics.sink
                 run?.acceptance = AcceptanceVideoDiagnostics(stream: id, sink: sink)
-                (encoder as? DashVideoEncoder)?.setAcceptanceOutput {
-                    sink(id, .backgroundSample(.encodedAU))
-                }
+                (encoder as? DashVideoEncoder)?.setAcceptanceSink { sink(id, $0) }
             }
         #endif
         state = .preparing
@@ -518,7 +518,7 @@ actor DashVideoPipeline {
     /// producer/consumer must return rather than await the cleanup that joins that task.
     private func beginTeardown(failure: String?) {
         #if DEBUG && os(iOS)
-            (run?.encoder as? DashVideoEncoder)?.setAcceptanceOutput(nil)
+            (run?.encoder as? DashVideoEncoder)?.setAcceptanceSink(nil)
             run?.acceptance?.flush()
         #endif
         guard let current = run else { return }

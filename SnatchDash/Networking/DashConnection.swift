@@ -72,7 +72,7 @@ actor DashConnection {
 
     #if DEBUG && os(iOS)
         private var acceptance: AcceptanceRecorder?
-        private var acceptanceLive: (any AcceptanceLiveRendering)?
+        private var acceptanceLive: (renderer: any AcceptanceLiveRendering, softwareEncoder: Bool)?
         private var acceptanceCommand = UUID()
         private var fixture: (id: UUID, task: Task<Void, Never>, destination: DashVideoDestination)?
         private var fixtureClosing: Task<Void, Never>?
@@ -164,15 +164,26 @@ actor DashConnection {
             videoRevision &+= 1
             let revision = videoRevision
             let owner = sessionID
+            let factory: DashVideoEncoderFactory
+            #if DEBUG && os(iOS)
+                let live = acceptanceLive.flatMap { $0.renderer.source.id == source.id ? $0 : nil }
+                if live?.softwareEncoder == true {
+                    factory = { DashVideoEncoder(softwareOnly: true) }
+                } else {
+                    factory = encoderFactory
+                }
+            #else
+                factory = encoderFactory
+            #endif
             pipeline = DashVideoPipeline(
-                destination: current.video, timing: timing, encoderFactory: encoderFactory,
+                destination: current.video, timing: timing, encoderFactory: factory,
                 stateChanged: { [weak self] state in
                     await self?.videoChanged(state, sessionID: owner, revision: revision)
                 }
             )
             videoPipeline = pipeline
             #if DEBUG && os(iOS)
-                if let acceptance, let renderer = acceptanceLive, renderer.source.id == source.id {
+                if let acceptance, let renderer = live?.renderer {
                     await pipeline.setAcceptanceDiagnostics(bind: { renderer.bind(streamID: $0) }) { stream, fact in
                         acceptance.video(fact, session: owner, stream: stream)
                     }
@@ -722,10 +733,10 @@ actor DashConnection {
             await session.setAcceptanceObserver? { recorder.wire($0, session: owner) }
         }
 
-        func startAcceptanceLive(_ renderer: any AcceptanceLiveRendering) async throws {
+        func startAcceptanceLive(_ renderer: any AcceptanceLiveRendering, softwareEncoder: Bool = false) async throws {
             let request = try await prepareAcceptanceProjection()
             try checkAcceptanceProjection(request)
-            acceptanceLive = renderer
+            acceptanceLive = (renderer, softwareEncoder)
             try await startProjection(source: renderer.source)
         }
 

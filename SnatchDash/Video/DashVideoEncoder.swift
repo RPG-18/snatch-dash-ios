@@ -20,10 +20,12 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     private let queue = DispatchQueue(label: "snatch-dash.video-encoder", qos: .userInitiated)
     private let encodeFrame: EncodeFrame
     #if DEBUG && os(iOS)
-        private let acceptanceOutput = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+        private let softwareOnly: Bool
+        private typealias AcceptanceSink = @Sendable (AcceptanceVideoFact) -> Void
+        private let acceptanceSink = OSAllocatedUnfairLock<AcceptanceSink?>(initialState: nil)
 
-        func setAcceptanceOutput(_ observer: (@Sendable () -> Void)?) {
-            acceptanceOutput.withLock { $0 = observer }
+        func setAcceptanceSink(_ sink: (@Sendable (AcceptanceVideoFact) -> Void)?) {
+            acceptanceSink.withLock { $0 = sink }
         }
     #endif
     private var session: VTCompressionSession?
@@ -47,16 +49,27 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         var delivered = false
     }
 
-    convenience init() {
-        self.init(encode: { session, buffer, timestamp, properties, flags, callback in
-            VTCompressionSessionEncodeFrame(
-                session, imageBuffer: buffer, presentationTimeStamp: timestamp, duration: .invalid,
-                frameProperties: properties, infoFlagsOut: flags, outputHandler: callback
-            )
-        })
+    private static let nativeEncode: EncodeFrame = { session, buffer, timestamp, properties, flags, callback in
+        VTCompressionSessionEncodeFrame(
+            session, imageBuffer: buffer, presentationTimeStamp: timestamp, duration: .invalid,
+            frameProperties: properties, infoFlagsOut: flags, outputHandler: callback
+        )
     }
 
-    private init(encode: @escaping EncodeFrame) {
+    convenience init() {
+        self.init(encode: Self.nativeEncode)
+    }
+
+    #if DEBUG && os(iOS)
+        convenience init(softwareOnly: Bool) {
+            self.init(encode: Self.nativeEncode, softwareOnly: softwareOnly)
+        }
+    #endif
+
+    private init(encode: @escaping EncodeFrame, softwareOnly: Bool = false) {
+        #if DEBUG && os(iOS)
+            self.softwareOnly = softwareOnly
+        #endif
         let stream = AsyncThrowingStream<DashEncodedFrame, any Error>.makeStream(
             bufferingPolicy: .bufferingOldest(2)
         )
@@ -180,6 +193,24 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     }
 
     private func prepareOnQueue() throws {
+        let specification: CFDictionary?
+        #if DEBUG && os(iOS)
+            let observesSelection = acceptanceSink.withLock { sink in
+                sink?(.encoderRequested(softwareOnly: softwareOnly))
+                return sink != nil
+            }
+            if softwareOnly {
+                guard #available(iOS 17.4, *) else {
+                    throw DashVideoError.invalidOutput("Программный H.264 требует iOS 17.4 или новее")
+                }
+                let hardwareKey = kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
+                specification = [hardwareKey: kCFBooleanFalse] as CFDictionary
+            } else {
+                specification = nil
+            }
+        #else
+            specification = nil
+        #endif
         var created: VTCompressionSession?
         let attributes: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -190,7 +221,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         try Self.requireSuccess(
             VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault, width: 526, height: 300, codecType: kCMVideoCodecType_H264,
-                encoderSpecification: nil, imageBufferAttributes: attributes as CFDictionary,
+                encoderSpecification: specification, imageBufferAttributes: attributes as CFDictionary,
                 compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
                 compressionSessionOut: &created
             ), "create session"
@@ -204,6 +235,15 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         try setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 8 as CFNumber)
         try setProperty(kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
         try Self.requireSuccess(VTCompressionSessionPrepareToEncodeFrames(created), "prepare session")
+        #if DEBUG && os(iOS)
+            if observesSelection || softwareOnly {
+                let hardware = Self.hardwareAcceleration(of: created)
+                acceptanceSink.withLock { $0?(.encoderSelected(hardwareAccelerated: hardware)) }
+                if softwareOnly, hardware == true {
+                    throw DashVideoError.invalidOutput("VideoToolbox выбрал аппаратный H.264 вместо программного")
+                }
+            }
+        #endif
         var createdPool: CVPixelBufferPool?
         try Self.requireSuccess(
             CVPixelBufferPoolCreate(
@@ -214,6 +254,20 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         guard let createdPool else { throw DashVideoError.invalidOutput("missing pixel pool") }
         pool = createdPool
     }
+
+    #if DEBUG && os(iOS)
+        private static func hardwareAcceleration(of session: VTCompressionSession) -> Bool? {
+            guard #available(iOS 17.4, *) else { return nil }
+            var value: Unmanaged<CFTypeRef>?
+            let status = VTSessionCopyProperty(
+                session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                allocator: kCFAllocatorDefault, valueOut: &value
+            )
+            let property = value?.takeRetainedValue()
+            guard status == noErr else { return nil }
+            return property as? Bool
+        }
+    #endif
 
     private func setProperty(_ key: CFString, value: CFTypeRef) throws {
         guard let session else { throw DashVideoError.invalidOutput("missing compression session") }
@@ -243,7 +297,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
             } else if let sample = result.sample {
                 let frame = try AVCOutput.frame(from: sample)
                 #if DEBUG && os(iOS)
-                    acceptanceOutput.withLock { $0?() }
+                    acceptanceSink.withLock { $0?(.backgroundSample(.encodedAU)) }
                 #endif
                 finish(id: id, completion: .frame(frame))
             } else {

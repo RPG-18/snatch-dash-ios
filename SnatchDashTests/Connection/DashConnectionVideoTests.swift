@@ -511,6 +511,45 @@ struct DashConnectionVideoTests {
                 ])
         }
 
+        @available(iOS 17.4, *)
+        @MainActor @Test func liveEncoderSelectionSurvivesRepeatingAnAttempt() async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try await withRide { test in
+                let model = AcceptanceRunModel(connection: test.connection, ride: test.ride, journalRoot: directory)
+                await model.begin(model: "Test dash", firmware: "Test firmware", sim: .unknown, conditions: "")
+                let runID = try #require(model.activeRun)
+                model.startAttempt(.lockLive)
+                let first = try #require(model.scope)
+                try await test.connect()
+                var receipts = test.harness.receipts.makeAsyncIterator()
+
+                model.setSoftwareEncoder(true)
+                model.live()
+                _ = try #require(await receipts.next())
+                model.startAttempt(.lockLive)
+                let repeated = try #require(model.scope)
+                #expect(repeated != first)
+                model.setSoftwareEncoder(false)
+                #expect(model.softwareEncoder)
+
+                await model.stopVideo()
+                model.live()
+                _ = try #require(await receipts.next())
+                await model.stopVideo()
+
+                model.setSoftwareEncoder(false)
+                model.live()
+                _ = try #require(await receipts.next())
+                await model.finish()
+
+                let saved = try #require(model.history.first { $0.runID == runID })
+                let requests = saved.events.filter { $0.event == AcceptanceFact.encoderRequested.rawValue }
+                #expect(requests.compactMap(\.attemptID) == [first.id, repeated.id, repeated.id])
+                #expect(requests.compactMap { $0.details.codes["mode"] } == ["software", "software", "automatic"])
+            }
+        }
+
         @MainActor @Test func finishingLockAcceptanceStopsRideAndCorrelatesLiveStreams() async throws {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }

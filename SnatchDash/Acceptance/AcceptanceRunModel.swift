@@ -30,7 +30,11 @@
         private(set) var probing = false
         private(set) var videoStopping = false
         private(set) var moving = false
+        private(set) var softwareEncoder = false
         var videoBusy: Bool { videoAction != nil || videoStopping }
+        var canChangeEncoder: Bool {
+            activeRun != nil && !busy && !videoBusy && !requestedTestVideo && ride.phase == .idle
+        }
         private(set) var error: String?
         var share: Share?
 
@@ -170,11 +174,18 @@
 
         func startRide(with snapshot: DashConnectionSnapshot) {
             guard canStartRide(with: snapshot), let scope else { return }
-            ride.startForAcceptance(scope)
+            ride.startForAcceptance(scope, softwareEncoder: softwareEncoder)
+        }
+
+        func setSoftwareEncoder(_ enabled: Bool) {
+            guard canChangeEncoder else { return }
+            softwareEncoder = enabled
         }
 
         func live() {
-            startVideo { [connection, renderer] in try await connection.startAcceptanceLive(renderer) }
+            startVideo { [connection, renderer, softwareEncoder] in
+                try await connection.startAcceptanceLive(renderer, softwareEncoder: softwareEncoder)
+            }
         }
 
         func fixture() {
@@ -263,6 +274,7 @@
                             scope: scope)
                         self.error =
                             code.map { "Эталон H.264: \($0.localizedDescription)" }
+                            ?? (error as? DashVideoError)?.localizedDescription
                             ?? "Не удалось запустить проекцию. Проверьте K1G ready."
                     }
                 }
@@ -284,6 +296,7 @@
             recorder?.seal()
             recorder = nil
             requestedTestVideo = false
+            softwareEncoder = false
         }
 
         private func storageFailed() async {

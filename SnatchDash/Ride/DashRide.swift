@@ -29,6 +29,7 @@ final class DashRide {
     #if DEBUG
         @ObservationIgnored private var acceptance: AcceptanceRecorder?
         @ObservationIgnored private var acceptanceScope: AcceptanceRecorder.Scope?
+        @ObservationIgnored private var acceptanceSoftwareEncoder = false
     #endif
 
     init(
@@ -53,9 +54,10 @@ final class DashRide {
     #if DEBUG
         func setAcceptance(_ recorder: AcceptanceRecorder?) { acceptance = recorder }
 
-        func startForAcceptance(_ scope: AcceptanceRecorder.Scope) {
+        func startForAcceptance(_ scope: AcceptanceRecorder.Scope, softwareEncoder: Bool) {
             guard acceptance != nil, scope.task.isLock, canStart(with: snapshot) else { return }
             acceptanceScope = scope
+            acceptanceSoftwareEncoder = softwareEncoder
             requestRide()
         }
     #endif
@@ -180,6 +182,7 @@ final class DashRide {
         self.renderer = renderer
         #if DEBUG
             let audited = acceptanceScope != nil
+            let softwareEncoder = acceptanceSoftwareEncoder
             if let acceptanceScope {
                 acceptance?.record(
                     .rideLocationStarted, details: .init(flags: ["reducedAccuracy": reducedAccuracy]),
@@ -192,7 +195,7 @@ final class DashRide {
             do {
                 #if DEBUG
                     if audited {
-                        try await connection.startAcceptanceLive(renderer)
+                        try await connection.startAcceptanceLive(renderer, softwareEncoder: softwareEncoder)
                     } else {
                         try await connection.startProjection(source: renderer.source)
                     }
