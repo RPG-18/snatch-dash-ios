@@ -223,7 +223,14 @@ final class DashRide {
     private func receive(_ event: RideLocationEvent) {
         switch event {
         case .authorizationChanged: checkAuthorization()
+        #if DEBUG
+            case .locationCallback:
+                if let acceptanceScope { acceptance?.backgroundSample(.locationCallback, scope: acceptanceScope) }
+        #endif
         case .sample(let speed, let timestamp):
+            #if DEBUG
+                if let acceptanceScope { acceptance?.backgroundSample(.locationSample, scope: acceptanceScope) }
+            #endif
             if renderer?.update(speed: speed, timestamp: timestamp, reducedAccuracy: reducedAccuracy) == true, !hasFix {
                 hasFix = true
                 #if DEBUG

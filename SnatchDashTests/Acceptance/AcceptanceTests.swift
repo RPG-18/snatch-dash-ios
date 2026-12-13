@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import Testing
+    import os
 
     @testable import SnatchDash
 
@@ -340,7 +341,95 @@
             return .init(criterion: criterion, id: id, rows: events, result: .incomplete, missing: [])
         }
 
+        @Test func backgroundDiagnosticsSeparateLockWindowsAndReportStageSilence() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Int64(0))
+            try await withRun(nowMs: { clock.withLock { $0 } }) { journal, recorder in
+                let first = recorder.begin(.lockLive)
+                recorder.record(.background)
+                recorder.backgroundSample(.locationSample, scope: first)
+                recorder.record(.foreground)
+
+                recorder.record(.locking, source: .operator)
+                recorder.backgroundSample(.locationSample, scope: first)
+                clock.withLock { $0 = 100 }
+                recorder.record(.background)
+                clock.withLock { $0 = 140 }
+                recorder.backgroundSample(.locationSample, scope: first)
+                recorder.video(
+                    .backgroundSample(.frameTick, tickDelay: .milliseconds(36)), session: UUID(), stream: UUID())
+                let audit = AcceptanceWireAudit()
+                let owner = UUID()
+                audit.setObserver { recorder.wire($0, session: owner) }
+                let ticket = try #require(audit.ticket())
+                audit.count(.rtpTX, ticket: ticket)
+                audit.count(.controlTX, ticket: ticket)
+                clock.withLock { $0 = 200 }
+                audit.count(.heartbeatTX, ticket: ticket)
+                recorder.record(.background)
+                recorder.backgroundSample(.locationSample, scope: first)
+                recorder.video(
+                    .backgroundSample(.frameTick, tickDelay: .milliseconds(14)), session: UUID(), stream: UUID())
+                clock.withLock { $0 = 300 }
+                recorder.record(.foreground)
+                audit.setObserver(nil)
+                recorder.backgroundSample(.locationSample, scope: first)
+
+                let second = recorder.begin(.lockLive)
+                recorder.record(.locking, source: .operator)
+                recorder.record(.background)
+                clock.withLock { $0 = 340 }
+                recorder.backgroundSample(.locationSample, scope: first)
+                recorder.backgroundSample(.locationSample, scope: second)
+                clock.withLock { $0 = 400 }
+                recorder.seal()
+                recorder.record(.foreground)
+
+                let snapshot = try await journal.snapshot(runID: recorder.runID)
+                let rows = snapshot.events.filter { $0.event == AcceptanceFact.backgroundDiagnostics.rawValue }
+                try #require(rows.count == 2)
+                let complete = rows[0]
+                #expect(complete.attemptID == first.id)
+                #expect(complete.details.flags["complete"] == true)
+                #expect(complete.details.counts["durationMs"] == 200)
+                #expect(complete.details.counts["locationSample"] == 2)
+                #expect(complete.details.counts["locationSampleLastMs"] == 200)
+                #expect(complete.details.counts["locationSampleMaxGapMs"] == 60)
+                #expect(complete.details.counts["locationSampleMaxSilenceMs"] == 100)
+                #expect(complete.details.counts["maxTickDelayMs"] == 36)
+                #expect(complete.details.counts["rtpTX"] == 1)
+                #expect(complete.details.counts["controlTX"] == 2)
+                #expect(complete.details.counts["heartbeatTX"] == 1)
+                #expect(complete.details.counts["controlTXLastMs"] == 200)
+                #expect(complete.details.counts["heartbeatTXLastMs"] == 200)
+                #expect(complete.details.counts["controlTXMaxGapMs"] == 60)
+                let traffic = snapshot.events.filter { $0.event == AcceptanceFact.traffic.rawValue }
+                #expect(traffic.reduce(0) { $0 + $1.details.counts["controlTX", default: 0] } == 2)
+                #expect(complete.details.counts["encodedAU"] == 0)
+                let partial = rows[1]
+                #expect(partial.attemptID == second.id)
+                #expect(partial.details.flags["complete"] == false)
+                #expect(partial.details.counts["locationSample"] == 1)
+                #expect(partial.details.counts["locationSampleMaxGapMs"] == nil)
+                #expect(partial.details.counts["rtpTX"] == 0)
+                let report = AcceptanceReport.render(snapshot)
+                #expect(report.contains("Фоновая диагностика: 200 мс (до возврата)"))
+                #expect(report.contains("Закодированные AU: нет зарегистрированных событий"))
+                #expect(report.contains("Core Location: вызовы didUpdateLocations: нет зарегистрированных событий."))
+            }
+        }
+
+        @Test func legacyBackgroundReportOmitsLocationCallback() throws {
+            let attempt = try rideAttempt([
+                RideReportRow(.backgroundDiagnostics, at: 100, details: .init(counts: ["locationSample": 0]))
+            ])
+            let row = try #require(attempt.rows.first)
+            let description = AcceptanceReport.describe(row)
+            #expect(!description.contains("didUpdateLocations"))
+            #expect(description.contains("Геопозиция: измерения скорости: нет зарегистрированных событий."))
+        }
+
         private func withRun<T>(
+            nowMs: @escaping @Sendable () -> Int64 = { Int64(AcceptanceJournal.elapsedMilliseconds(at: .now)) },
             _ action: (AcceptanceJournal, AcceptanceRecorder) async throws -> T
         ) async throws -> T {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -353,7 +442,7 @@
                     details: .init(
                         environment: .init(
                             dashModel: "Test dash", dashFirmware: "v1"))))
-            let result = try await action(journal, AcceptanceRecorder(runID: id, journal: journal))
+            let result = try await action(journal, AcceptanceRecorder(runID: id, journal: journal, nowMs: nowMs))
             try await journal.finish(.init(runID: id, event: AcceptanceJournal.finishedEvent))
             return result
         }

@@ -477,6 +477,40 @@ struct DashConnectionVideoTests {
     }
 
     #if DEBUG
+        @MainActor @Test func locationCallbackPrecedesEachBatchResultButNotErrors() {
+            enum Signal: Equatable {
+                case callback, unavailable, sample(Double, Date), other
+            }
+
+            let provider = RideLocation()
+            var signals: [Signal] = []
+            provider.onEvent = { event in
+                switch event {
+                case .locationCallback: signals.append(.callback)
+                case .unavailable: signals.append(.unavailable)
+                case .sample(let speed, let timestamp): signals.append(.sample(speed, timestamp))
+                default: signals.append(.other)
+                }
+            }
+            let manager = CLLocationManager()
+            let timestamp = Date()
+            let invalid = CLLocation(
+                coordinate: .init(latitude: 10, longitude: 20), altitude: 0, horizontalAccuracy: 5,
+                verticalAccuracy: 5, course: 0, speed: -1, timestamp: timestamp)
+            let valid = CLLocation(
+                coordinate: invalid.coordinate, altitude: 0, horizontalAccuracy: 5,
+                verticalAccuracy: 5, course: 0, speed: 0, timestamp: timestamp)
+
+            provider.locationManager(manager, didUpdateLocations: [])
+            provider.locationManager(manager, didUpdateLocations: [invalid])
+            provider.locationManager(manager, didUpdateLocations: [invalid, valid])
+            provider.locationManager(manager, didFailWithError: CLError(.locationUnknown))
+            #expect(
+                signals == [
+                    .callback, .unavailable, .callback, .unavailable, .callback, .sample(0, timestamp), .unavailable,
+                ])
+        }
+
         @MainActor @Test func finishingLockAcceptanceStopsRideAndCorrelatesLiveStreams() async throws {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -510,6 +544,10 @@ struct DashConnectionVideoTests {
                 try #require(test.ride.hasFix)
                 model.lockMarker(with: projecting)
                 model.scene(active: false)
+                test.location.send(.locationCallback)
+                test.location.send(.unavailable)
+                test.location.send(.locationCallback)
+                test.location.send(.sample(speed: 0, timestamp: .now))
                 test.ride.setForeground(false)
                 await test.connection.setForeground(false)
 
@@ -564,6 +602,13 @@ struct DashConnectionVideoTests {
             #expect(rideEvents[1].details.flags == ["reducedAccuracy": true])
             #expect(rideEvents[1].seq < started[0].seq)
             #expect(rideEvents[2].details.counts.isEmpty && rideEvents[2].details.measurements.isEmpty)
+            let background = try #require(events.first { $0.event == AcceptanceFact.backgroundDiagnostics.rawValue })
+            #expect(background.details.counts["locationCallback"] == 2)
+            #expect(background.details.counts["locationSample"] == 1)
+            #expect(background.details.measurements.isEmpty && background.details.codes.isEmpty)
+            for key in ["latitude", "longitude", "speed"] {
+                #expect(background.details.counts[key] == nil)
+            }
             #expect(rideEvents[3].details.codes == ["reason": "finish"])
             #expect(rideEvents[3].seq < stopped[1].seq)
             let lock = try #require(events.first { $0.event == AcceptanceFact.locking.rawValue })

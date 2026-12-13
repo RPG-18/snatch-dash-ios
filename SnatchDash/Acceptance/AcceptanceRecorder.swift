@@ -14,7 +14,77 @@
         case fixtureStarted, fixtureStopped, fixtureFailed, liveStarted, liveStopped, liveFailed
         case requestedProfile, codecFormat, encodedSample, stimulusError, sceneRequested
         case rideRequested, rideLocationStarted, rideFirstFix, rideStopped
+        case backgroundDiagnostics
     }
+
+    #if DEBUG && os(iOS)
+        enum AcceptanceBackgroundStage: String, CaseIterable, Sendable {
+            case locationCallback, locationSample, frameTick, renderedFrame, encodedAU
+            case controlTX, controlRX, heartbeatTX, rtpTX
+
+            var title: String {
+                switch self {
+                case .locationCallback: "Core Location: вызовы didUpdateLocations"
+                case .locationSample: "Геопозиция: измерения скорости"
+                case .frameTick: "Кадровый планировщик"
+                case .renderedFrame: "Отрисованные кадры"
+                case .encodedAU: "Закодированные AU"
+                case .controlTX: "K1G TX"
+                case .controlRX: "K1G RX"
+                case .heartbeatTX: "Heartbeat TX"
+                case .rtpTX: "RTP TX"
+                }
+            }
+        }
+
+        /// One accumulator per marked background interval. Never retains individual samples or payloads.
+        struct AcceptanceBackground {
+            private struct Series {
+                var count: Int64 = 0
+                var last: Int64?
+                var maxGap: Int64?
+                var maxSilence: Int64 = 0
+
+                mutating func record(at now: Int64, since start: Int64) {
+                    let silence = now - (last ?? start)
+                    if last != nil { maxGap = max(maxGap ?? 0, silence) }
+                    maxSilence = max(maxSilence, silence)
+                    count += 1
+                    last = now
+                }
+            }
+
+            let start: Int64
+            private var series: [AcceptanceBackgroundStage: Series] = [:]
+            private var maxTickDelay: Int64?
+
+            mutating func record(_ stage: AcceptanceBackgroundStage, at now: Int64, tickDelay: Duration? = nil) {
+                if stage == .heartbeatTX {
+                    series[.controlTX, default: Series()].record(at: now, since: start)
+                }
+                series[stage, default: Series()].record(at: now, since: start)
+                if let tickDelay {
+                    let parts = tickDelay.components
+                    let delay = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+                    maxTickDelay = max(maxTickDelay ?? 0, delay)
+                }
+            }
+
+            func details(at end: Int64, complete: Bool) -> AcceptanceEvent.Details {
+                var counts: [String: Int64] = ["startMs": start, "durationMs": end - start]
+                counts["maxTickDelayMs"] = maxTickDelay
+                for stage in AcceptanceBackgroundStage.allCases {
+                    let samples = series[stage] ?? Series()
+                    let key = stage.rawValue
+                    counts[key] = samples.count
+                    counts[key + "LastMs"] = samples.last
+                    counts[key + "MaxGapMs"] = samples.maxGap
+                    counts[key + "MaxSilenceMs"] = max(samples.maxSilence, end - (samples.last ?? start))
+                }
+                return .init(flags: ["complete": complete], counts: counts)
+            }
+        }
+    #endif
 
     /// The same recorder is shared by the app owner and the production callbacks. The lock only
     /// sequences scope changes and bounded enqueue; file I/O never runs under it.
@@ -28,21 +98,29 @@
             var scope: Scope?
             var streams: [UUID: UUID] = [:]
             var accepting = true
+            var lockArmed = false
+            var background: AcceptanceBackground?
         }
 
         let runID: UUID
         private let journal: AcceptanceJournal
+        private let nowMs: @Sendable () -> Int64
         private let state = OSAllocatedUnfairLock(initialState: State())
 
-        init(runID: UUID, journal: AcceptanceJournal) {
+        init(
+            runID: UUID, journal: AcceptanceJournal,
+            nowMs: @escaping @Sendable () -> Int64 = { Int64(AcceptanceJournal.elapsedMilliseconds(at: .now)) }
+        ) {
             self.runID = runID
             self.journal = journal
+            self.nowMs = nowMs
         }
 
         func begin(_ task: AcceptanceCriterion) -> Scope {
             state.withLock { state in
                 let scope = Scope(id: UUID(), task: task)
                 if state.accepting {
+                    finishBackground(&state, complete: false)
                     state.scope = scope
                     emit(.attemptStarted, scope: scope, source: .operator, checkpoint: true)
                 }
@@ -50,7 +128,26 @@
             }
         }
 
-        func seal() { state.withLock { $0.accepting = false } }
+        func seal() {
+            state.withLock {
+                finishBackground(&$0, complete: false)
+                $0.accepting = false
+            }
+        }
+
+        func backgroundSample(_ stage: AcceptanceBackgroundStage, tickDelay: Duration? = nil, scope: Scope? = nil) {
+            state.withLock {
+                guard $0.background != nil, scope == nil || scope == $0.scope else { return }
+                $0.background?.record(stage, at: nowMs(), tickDelay: tickDelay)
+            }
+        }
+
+        private func finishBackground(_ state: inout State, complete: Bool) {
+            state.lockArmed = false
+            guard let interval = state.background else { return }
+            state.background = nil
+            emit(.backgroundDiagnostics, scope: state.scope, details: interval.details(at: nowMs(), complete: complete))
+        }
 
         func record(
             _ fact: AcceptanceFact, session: UUID? = nil, stream: UUID? = nil,
@@ -62,6 +159,15 @@
                 emit(
                     fact, scope: state.scope, session: session, stream: stream ?? session.flatMap { state.streams[$0] },
                     details: details, source: source, checkpoint: checkpoint)
+                switch fact {
+                case .locking where state.scope?.task.isLock == true && state.background == nil:
+                    state.lockArmed = true
+                case .background where state.lockArmed && state.background == nil:
+                    state.background = AcceptanceBackground(start: nowMs())
+                case .foreground where state.background != nil:
+                    finishBackground(&state, complete: true)
+                default: break
+                }
             }
         }
 
@@ -96,6 +202,9 @@
             let event: AcceptanceFact
             let details: AcceptanceEvent.Details
             switch fact {
+            case .backgroundSample(let stage):
+                backgroundSample(stage)
+                return
             case .handshaking: (event, details) = (.handshaking, .init())
             case .navEntryCompleted: (event, details) = (.navEntryCompleted, .init())
             case .projection(let active): (event, details) = (active ? .projectionStarted : .projectionStopped, .init())
@@ -151,6 +260,8 @@
 
         func video(_ fact: AcceptanceVideoFact, session: UUID, stream: UUID) {
             switch fact {
+            case .backgroundSample(let stage, let tickDelay):
+                backgroundSample(stage, tickDelay: tickDelay)
             case .started: startStream(.liveStarted, session: session, stream: stream)
             case .ended(let failed): endStream(failed ? .liveFailed : .liveStopped, session: session, stream: stream)
             case .failure(let stage, let reason, let status, let operation):

@@ -2,8 +2,11 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import VideoToolbox
+#if DEBUG && os(iOS)
+    import os
+#endif
 
-/// All mutable state and VT/pool operations are confined to `queue`. The unchecked conformance
+/// Codec state and VT/pool operations are confined to `queue`. The unchecked conformance
 /// bridges the legacy Core Foundation APIs, not shared access to their mutable objects.
 final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     typealias EncodeFrame =
@@ -16,6 +19,13 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     private let continuation: AsyncThrowingStream<DashEncodedFrame, any Error>.Continuation
     private let queue = DispatchQueue(label: "snatch-dash.video-encoder", qos: .userInitiated)
     private let encodeFrame: EncodeFrame
+    #if DEBUG && os(iOS)
+        private let acceptanceOutput = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+        func setAcceptanceOutput(_ observer: (@Sendable () -> Void)?) {
+            acceptanceOutput.withLock { $0 = observer }
+        }
+    #endif
     private var session: VTCompressionSession?
     private var pool: CVPixelBufferPool?
     private var closed = false
@@ -231,7 +241,11 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
             if result.flags.contains(.frameDropped) {
                 finish(id: id, completion: .dropped)
             } else if let sample = result.sample {
-                finish(id: id, completion: .frame(try AVCOutput.frame(from: sample)))
+                let frame = try AVCOutput.frame(from: sample)
+                #if DEBUG && os(iOS)
+                    acceptanceOutput.withLock { $0?() }
+                #endif
+                finish(id: id, completion: .frame(frame))
             } else {
                 throw DashVideoError.invalidOutput("compression returned no sample")
             }

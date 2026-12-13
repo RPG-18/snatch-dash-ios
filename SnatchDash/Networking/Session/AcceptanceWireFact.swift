@@ -28,6 +28,7 @@
         case artworkCompleted(revision: UInt64, marker: AcceptanceArtworkMarker)
         case artworkCancelled(revision: UInt64, marker: AcceptanceArtworkMarker)
         case traffic(AcceptanceWireTraffic)
+        case backgroundSample(AcceptanceBackgroundStage)
     }
 
     /// One recorder per live K1G session, shared by its control actor and RTP socket closure.
@@ -36,7 +37,7 @@
         typealias Observer = @Sendable (AcceptanceWireFact) -> Void
 
         enum Direction {
-            case controlTX, controlRX, rtpTX
+            case controlTX, heartbeatTX, controlRX, rtpTX
         }
 
         private struct Observation {
@@ -101,9 +102,15 @@
                 }
                 state?.traffic?.lastAt = now
                 switch direction {
-                case .controlTX: state?.traffic?.controlTX += 1
-                case .controlRX: state?.traffic?.controlRX += 1
-                case .rtpTX: state?.traffic?.rtpTX += 1
+                case .controlTX, .heartbeatTX:
+                    state?.traffic?.controlTX += 1
+                    state?.sink(.backgroundSample(direction == .heartbeatTX ? .heartbeatTX : .controlTX))
+                case .controlRX:
+                    state?.traffic?.controlRX += 1
+                    state?.sink(.backgroundSample(.controlRX))
+                case .rtpTX:
+                    state?.traffic?.rtpTX += 1
+                    state?.sink(.backgroundSample(.rtpTX))
                 }
             }
         }

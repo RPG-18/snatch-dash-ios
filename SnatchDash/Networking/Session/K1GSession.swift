@@ -808,7 +808,17 @@ actor K1GSession: DashSessionService {
                 await completeSkipped(request)
                 return
             }
-            try await sendPacket(packet, validity: request.validity)
+            #if DEBUG && os(iOS)
+                let isHeartbeat: Bool
+                if case .heartbeat = request.command {
+                    isHeartbeat = true
+                } else {
+                    isHeartbeat = false
+                }
+            #else
+                let isHeartbeat = false
+            #endif
+            try await sendPacket(packet, validity: request.validity, isHeartbeat: isHeartbeat)
             #if DEBUG && os(iOS)
                 if acceptanceArtwork != nil {
                     recordAcceptanceArtworkSend(request)
@@ -843,24 +853,24 @@ actor K1GSession: DashSessionService {
         }
     }
 
-    private func sendDatagram(_ packet: Data) async throws {
+    private func sendDatagram(_ packet: Data, isHeartbeat: Bool) async throws {
         #if DEBUG && os(iOS)
             let audit = acceptanceWire
             let ticket = audit?.ticket()
         #endif
         try await transport.send(packet)
         #if DEBUG && os(iOS)
-            if let ticket { audit?.count(.controlTX, ticket: ticket) }
+            if let ticket { audit?.count(isHeartbeat ? .heartbeatTX : .controlTX, ticket: ticket) }
         #endif
     }
 
-    private func sendPacket(_ packet: Data, validity: RequestValidity) async throws {
+    private func sendPacket(_ packet: Data, validity: RequestValidity, isHeartbeat: Bool) async throws {
         switch validity {
         case .always:
-            try await sendDatagram(packet)
+            try await sendDatagram(packet, isHeartbeat: isHeartbeat)
         case .projectionStart(let operationID):
             let operation = Task {
-                try await self.sendDatagram(packet)
+                try await self.sendDatagram(packet, isHeartbeat: isHeartbeat)
             }
             activeProjectionStartSend = ProjectionStartSend(
                 operationID: operationID,
@@ -886,7 +896,7 @@ actor K1GSession: DashSessionService {
         case .media:
             let id = UUID()
             let operation = Task {
-                try await self.sendDatagram(packet)
+                try await self.sendDatagram(packet, isHeartbeat: isHeartbeat)
             }
             activeMediaSend = operation
             activeMediaSendID = id

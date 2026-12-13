@@ -23,6 +23,7 @@ import Foundation
         }
 
         case started
+        case backgroundSample(AcceptanceBackgroundStage, tickDelay: Duration? = nil)
         case profileRequested(fps: Int, bitrate: Int, ptsMs: Int64)
         case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
         case sample(Sample)
@@ -280,11 +281,31 @@ actor DashVideoPipeline {
         }
         epoch &+= 1
         let id = UUID()
-        run = Run(id: id, source: source, encoder: encoderFactory(), epoch: epoch)
+        #if DEBUG && os(iOS)
+            let frameSource: DashFrameSource
+            if let acceptanceDiagnostics {
+                let sink = acceptanceDiagnostics.sink
+                frameSource = DashFrameSource(id: source.id, speed: source.speed) { buffer, pts in
+                    let drawn = try source.draw(buffer, pts)
+                    if drawn { sink(id, .backgroundSample(.renderedFrame)) }
+                    return drawn
+                }
+            } else {
+                frameSource = source
+            }
+        #else
+            let frameSource = source
+        #endif
+        let encoder = encoderFactory()
+        run = Run(id: id, source: frameSource, encoder: encoder, epoch: epoch)
         #if DEBUG && os(iOS)
             if let acceptanceDiagnostics {
                 acceptanceDiagnostics.bind(id)
-                run?.acceptance = AcceptanceVideoDiagnostics(stream: id, sink: acceptanceDiagnostics.sink)
+                let sink = acceptanceDiagnostics.sink
+                run?.acceptance = AcceptanceVideoDiagnostics(stream: id, sink: sink)
+                (encoder as? DashVideoEncoder)?.setAcceptanceOutput {
+                    sink(id, .backgroundSample(.encodedAU))
+                }
             }
         #endif
         state = .preparing
@@ -409,6 +430,7 @@ actor DashVideoPipeline {
                 }
                 current.lastPresentationTime = presentationTime
                 #if DEBUG && os(iOS)
+                    current.acceptance?.emit(.backgroundSample(.frameTick, tickDelay: max(.zero, now - deadline)))
                     current.acceptance?.request(profile, pts: presentationTime, now: now)
                 #endif
                 run = current
@@ -496,6 +518,7 @@ actor DashVideoPipeline {
     /// producer/consumer must return rather than await the cleanup that joins that task.
     private func beginTeardown(failure: String?) {
         #if DEBUG && os(iOS)
+            (run?.encoder as? DashVideoEncoder)?.setAcceptanceOutput(nil)
             run?.acceptance?.flush()
         #endif
         guard let current = run else { return }

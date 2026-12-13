@@ -209,6 +209,57 @@ struct K1GSessionTests {
     }
 
     #if DEBUG && os(iOS)
+        enum HeartbeatSendOutcome: CaseIterable, Sendable {
+            case sent, replacedObserver, closedTransport
+        }
+
+        @Test(arguments: HeartbeatSendOutcome.allCases)
+        func heartbeatAuditFollowsSuccessfulSend(_ outcome: HeartbeatSendOutcome) async throws {
+            let harness = try await makeReadySession()
+            defer { harness.collector.cancel() }
+            let audit = AcceptanceWireAudit()
+            let observed = OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>(initialState: [])
+            let replacement = OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>(initialState: [])
+            await harness.session.setAcceptanceObserver(Self.txObserver(observed), audit: audit)
+
+            do {
+                await harness.clock.waitForSleeper(requested: .milliseconds(250))
+                let previous = harness.clock.registrationCount(for: .milliseconds(250))
+                var sentCount = harness.sentCount
+                harness.clock.advance(by: .seconds(1))
+                try await waitForPendingCommand(.heartbeat(), transport: harness.transport, sentCount: &sentCount)
+                #expect(observed.withLock { $0.isEmpty })
+
+                if outcome == .replacedObserver {
+                    await harness.session.setAcceptanceObserver(Self.txObserver(replacement), audit: audit)
+                }
+                if outcome == .closedTransport {
+                    await harness.transport.close()
+                } else {
+                    try await permitCommand(.heartbeat(), transport: harness.transport, sentCount: &sentCount)
+                    await harness.clock.waitForRegistration(requested: .milliseconds(250), after: previous)
+                }
+            } catch {
+                await harness.session.close(farewell: false)
+                throw error
+            }
+
+            await harness.session.close(farewell: false)
+            #expect(observed.withLock { $0 } == (outcome == .sent ? [.heartbeatTX] : []))
+            #expect(replacement.withLock { $0.isEmpty })
+        }
+
+        private static func txObserver(
+            _ stages: OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>
+        ) -> AcceptanceWireAudit.Observer {
+            { fact in
+                guard case .backgroundSample(let stage) = fact, stage == .heartbeatTX || stage == .controlTX else {
+                    return
+                }
+                stages.withLock { $0.append(stage) }
+            }
+        }
+
         @Test("wire records identical button presses separately, each before its completed ACK")
         func wireRecordsDuplicateButtons() async throws {
             enum ButtonFact: Equatable, Sendable {

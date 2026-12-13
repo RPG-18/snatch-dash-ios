@@ -139,7 +139,35 @@
             return "controlTX \(tx), controlRX \(rx), rtpTX \(rtp); секундных окон с RTP: \(rtpWindows) из \(windows)"
         }
 
+        private static func backgroundDescription(_ row: AcceptanceEvent) -> String {
+            let counts = row.details.counts
+            let status = row.details.flags["complete"] == true ? "до возврата" : "неполный интервал"
+            let duration = counts["durationMs", default: 0]
+            var lines = ["seq \(row.seq) — Фоновая диагностика: \(duration) мс (\(status))."]
+            if let delay = counts["maxTickDelayMs"] {
+                lines.append("Макс. опоздание кадрового тика: \(delay) мс.")
+            }
+            for stage in AcceptanceBackgroundStage.allCases {
+                let key = stage.rawValue
+                guard let count = counts[key] else { continue }
+                guard count > 0 else {
+                    lines.append("\(stage.title): нет зарегистрированных событий.")
+                    continue
+                }
+                var line = "\(stage.title): \(count)"
+                if let last = counts[key + "LastMs"], let start = counts["startMs"] {
+                    line += "; последнее +\(last - start) мс"
+                }
+                if let gap = counts[key + "MaxGapMs"] { line += "; макс. интервал \(gap) мс" }
+                if let silence = counts[key + "MaxSilenceMs"] { line += "; макс. тишина с учётом границ \(silence) мс" }
+                lines.append(line + ".")
+            }
+            lines.append("Суммарно по сессиям. UDP TX — локальная отправка, не доставка. Тишина не доказывает suspend.")
+            return lines.joined(separator: "\n")
+        }
+
         static func describe(_ row: AcceptanceEvent, criterion: AcceptanceCriterion? = nil) -> String {
+            if row.event == AcceptanceFact.backgroundDiagnostics.rawValue { return backgroundDescription(row) }
             var fields: [String] = []
             if let id = row.sessionID { fields.append("сессия \(id.uuidString.prefix(8))") }
             if let id = row.streamID { fields.append("поток \(id.uuidString.prefix(8))") }

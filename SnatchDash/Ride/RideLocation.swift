@@ -12,6 +12,9 @@ protocol RideLocationProviding: AnyObject {
 }
 
 enum RideLocationEvent: Sendable {
+    #if DEBUG
+        case locationCallback
+    #endif
     case authorizationChanged
     case sample(speed: Double, timestamp: Date)
     case unavailable
@@ -58,6 +61,9 @@ final class RideLocation: NSObject, RideLocationProviding, CLLocationManagerDele
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        #if DEBUG
+            MainActor.assumeIsolated { onEvent?(.locationCallback) }
+        #endif
         guard let last = locations.last, last.horizontalAccuracy.isFinite, last.horizontalAccuracy >= 0,
             last.speed.isFinite, last.speed >= 0
         else {

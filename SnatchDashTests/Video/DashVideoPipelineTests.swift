@@ -218,6 +218,36 @@ struct DashVideoPipelineTests {
         await pipeline.stop()
     }
 
+    #if DEBUG && os(iOS)
+        @Test func encoderAuditContinuesDuringBlockedDestinationConfiguration() async throws {
+            let clock = ConnectionTestClock()
+            let encoder = DashVideoEncoder(encodeFrame: { _, _, timestamp, _, _, callback in
+                if let sample = try? AVCFixture.sample(timestamp: timestamp) { callback(noErr, [], sample) }
+                return noErr
+            })
+            let destination = PipelineTestDestination(blockConfiguration: true)
+            let pipeline = DashVideoPipeline(
+                destination: destination.destination, timing: clock.timing, encoderFactory: { encoder })
+            let count = OSAllocatedUnfairLock(initialState: 0)
+            await pipeline.setAcceptanceDiagnostics(bind: { _ in }) { _, fact in
+                if case .backgroundSample(.encodedAU, _) = fact { count.withLock { $0 += 1 } }
+            }
+            var configurations = destination.configurations.makeAsyncIterator()
+            var sleeps = clock.sleeps.makeAsyncIterator()
+            try await pipeline.start(source: source())
+
+            #expect(await configurations.next() != nil)
+            #expect(await sleeps.next() == .milliseconds(500))
+            #expect(count.withLock { $0 } == 1)
+            clock.advance(.milliseconds(500))
+            #expect(await sleeps.next() == .milliseconds(500))
+            await encoder.acknowledge(0)
+            #expect(count.withLock { $0 } == 2)
+            #expect(await destination.deliveries.count == 1)
+            await pipeline.stop()
+        }
+    #endif
+
     @Test(arguments: [false, true])
     func invalidationDuringConfigurationCannotPublishOldAccessUnit(stop: Bool) async throws {
         let clock = ConnectionTestClock()

@@ -3,6 +3,9 @@ import CoreVideo
 import Foundation
 import Testing
 import VideoToolbox
+#if DEBUG && os(iOS)
+    import os
+#endif
 @testable import SnatchDash
 
 @Suite("Native dash video encoder", .timeLimit(.minutes(1)))
@@ -183,9 +186,16 @@ struct DashVideoEncoderTests {
                 return -1234
             })
             try await withEncoder(encoder) { encoder in
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 await #expect(throws: DashVideoError.codec("encode frame", -1234)) {
                     try await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1)
                 }
+                #if os(iOS)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 0)
+                #endif
                 var iterator = encoder.output.makeAsyncIterator()
                 await #expect(throws: DashVideoError.codec("encode frame", -1234)) { try await iterator.next() }
             }
@@ -199,11 +209,18 @@ struct DashVideoEncoderTests {
                 return noErr
             })
             try await withEncoder(encoder) { (encoder: DashVideoEncoder) async throws -> Void in
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 for tick in 0..<6 {
                     #expect(
                         try await encoder.submit(
                             source: Self.source, presentationTime: .milliseconds(tick * 250), profile: .idle, epoch: 1))
                 }
+                #if os(iOS)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 0)
+                #endif
                 await encoder.close()
                 var iterator = encoder.output.makeAsyncIterator()
                 #expect(try await iterator.next() == nil)
@@ -226,8 +243,20 @@ struct DashVideoEncoderTests {
                         source: Self.source, presentationTime: .milliseconds(500), profile: .idle, epoch: 7))
                 var changed = AVCFixture.sps
                 changed[3] = 0x1F
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 try pending.complete(index: 1, sps: changed)
+                #if os(iOS)
+                    try pending.complete(index: 1, sps: changed)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 1)
+                #endif
                 try pending.complete(index: 0)
+                #if os(iOS)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 2)
+                #endif
                 var iterator = encoder.output.makeAsyncIterator()
                 let first = try #require(await iterator.next())
                 let second = try #require(await iterator.next())
@@ -253,11 +282,17 @@ struct DashVideoEncoderTests {
                 #expect(
                     try await encoder.submit(
                         source: Self.source, presentationTime: .milliseconds(500), profile: .idle, epoch: 1))
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 await encoder.close()
                 try pending.complete(index: 0)
                 try pending.complete(index: 1)
                 try pending.complete(index: 0)
                 await encoder.acknowledge(0)  // serial barrier after enqueued callbacks
+                #if os(iOS)
+                    #expect(count.withLock { $0 } == 0)
+                #endif
                 var iterator = encoder.output.makeAsyncIterator()
                 #expect(try await iterator.next() == nil)
             }
@@ -274,7 +309,14 @@ struct DashVideoEncoderTests {
             try await withEncoder(encoder) { (encoder: DashVideoEncoder) async throws -> Void in
                 #expect(
                     try await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1))
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 pending.fail(index: 0, status: -4321)
+                #if os(iOS)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 0)
+                #endif
                 var iterator = encoder.output.makeAsyncIterator()
                 await #expect(throws: DashVideoError.codec("compression callback", -4321)) { try await iterator.next() }
                 await #expect(throws: CancellationError.self) {
@@ -293,13 +335,48 @@ struct DashVideoEncoderTests {
                 return noErr
             })
             try await withEncoder(encoder) { encoder in
+                #if os(iOS)
+                    let count = observeOutput(encoder)
+                #endif
                 _ = try await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1)
+                #if os(iOS)
+                    await encoder.acknowledge(0)
+                    #expect(count.withLock { $0 } == 1)
+                #endif
                 var iterator = encoder.output.makeAsyncIterator()
                 await #expect(throws: DashVideoError.invalidOutput("first encoded frame is not IDR")) {
                     try await iterator.next()
                 }
             }
         }
+
+        #if os(iOS)
+            @Test func detachingOutputObserverDoesNotDiscardPendingFrame() async throws {
+                let pending = PendingCallbacks()
+                let encoder = DashVideoEncoder(encodeFrame: { _, _, timestamp, _, flags, callback in
+                    pending.append(timestamp: timestamp, callback: callback)
+                    flags.pointee = .asynchronous
+                    return noErr
+                })
+                try await withEncoder(encoder) { encoder in
+                    let count = observeOutput(encoder)
+                    try #require(
+                        await encoder.submit(source: Self.source, presentationTime: .zero, profile: .idle, epoch: 1))
+                    encoder.setAcceptanceOutput(nil)
+                    try pending.complete(index: 0)
+                    var iterator = encoder.output.makeAsyncIterator()
+                    let frame = try #require(await iterator.next())
+                    #expect(frame.accessUnit.isKeyFrame)
+                    #expect(count.withLock { $0 } == 0)
+                }
+            }
+
+            private func observeOutput(_ encoder: DashVideoEncoder) -> OSAllocatedUnfairLock<Int> {
+                let count = OSAllocatedUnfairLock(initialState: 0)
+                encoder.setAcceptanceOutput { count.withLock { $0 += 1 } }
+                return count
+            }
+        #endif
     #endif
 
     private static var source: DashFrameSource {
