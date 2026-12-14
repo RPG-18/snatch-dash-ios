@@ -78,7 +78,7 @@ actor DashUDPTransport: K1GTransport {
     }
 
     func send(_ data: Data) async throws {
-        let cancellation = DashSendCancellation()
+        let cancellation = DashSendCancellation<Void>()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             guard !isClosed else {
@@ -158,11 +158,9 @@ actor DashUDPTransport: K1GTransport {
             }
             do {
                 try await operation.value
-                pending.cancellation.clear()
                 nextSequence &+= 1
-                pending.cancellation.resume()
+                pending.cancellation.resume(returning: ())
             } catch {
-                pending.cancellation.clear()
                 if pending.cancellation.isCancelled || error is CancellationError {
                     pending.cancellation.resume(throwing: CancellationError())
                     continue
@@ -200,5 +198,5 @@ actor DashUDPTransport: K1GTransport {
 
 private struct PendingControlSend {
     let data: Data
-    let cancellation: DashSendCancellation
+    let cancellation: DashSendCancellation<Void>
 }

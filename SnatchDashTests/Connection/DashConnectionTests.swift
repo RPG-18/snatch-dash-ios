@@ -15,6 +15,20 @@ struct DashConnectionTests {
         return nil
     }
 
+    @Test func savedWiFiCredentialsCanBeReplacedAndForgotten() throws {
+        let credentials = DashCredentials(service: "SnatchDashTests.\(UUID().uuidString)")
+        defer { try? credentials.delete() }
+        #expect(try credentials.load() == nil)
+        let first = DashCredentials.Value(ssid: "K1G-TEST", password: "first password")
+        try credentials.save(first)
+        #expect(try credentials.load() == first)
+        let replacement = DashCredentials.Value(ssid: "K1G-NEXT", password: "next password")
+        try credentials.save(replacement)
+        #expect(try credentials.load() == replacement)
+        try credentials.delete()
+        #expect(try credentials.load() == nil)
+    }
+
     @Test func userDenialStopsAutomaticAttempts() async throws {
         let clock = ConnectionTestClock()
         let harness = ConnectionHarness()
@@ -77,10 +91,12 @@ struct DashConnectionTests {
         let harness = ConnectionHarness()
         await harness.setLink(try Self.link())
         let connection = DashConnection(services: harness.services)
-        await connection.connect(ssid: "K1G-TEST", password: "")
+        let accepted = UUID()
+        await connection.connect(ssid: "K1G-TEST", password: "", requestID: accepted)
         _ = await wait(connection, for: .ready)
-        await connection.connect(ssid: "K1G-TEST", password: "")
+        await connection.connect(ssid: "K1G-TEST", password: "", requestID: UUID())
         await connection.setForeground(false)
+        #expect(await connection.currentSnapshot().requestID == accepted)
         #expect(await harness.openCount == 1)
         #expect(await harness.closeCount == 0)
         await connection.disconnect()
@@ -159,6 +175,37 @@ struct DashConnectionTests {
         await connection.disconnect()
     }
 
+    @Test func foregroundCannotSeeReadyWhileOldLinkIsClosing() async throws {
+        let clock = ConnectionTestClock()
+        let harness = ConnectionHarness()
+        let original = try Self.link()
+        let replacement = try DashLink(
+            ssid: original.ssid, interfaceName: original.interfaceName, interfaceIndex: original.interfaceIndex,
+            address: "192.168.60.10", netmask: original.netmask)
+        await harness.setLink(original)
+        let connection = DashConnection(services: harness.services, timing: clock.timing)
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        var requests = harness.requests.makeAsyncIterator()
+        await connection.connect(ssid: original.ssid, password: "")
+        _ = try #require(await wait(connection, for: .ready))
+        while let interval = await sleeps.next(), interval != .seconds(1) {}
+
+        await connection.setForeground(false)
+        await harness.setLink(replacement)
+        await harness.holdNextClose()
+        clock.advance(.seconds(1))
+        #expect(await requests.next() == "close")
+
+        await connection.setForeground(true)
+        let duringClose = await connection.currentSnapshot()
+        #expect(duringClose.phase == .recovering)
+        #expect(!duringClose.projectionActive)
+        await harness.releaseClose()
+        _ = try #require(await wait(connection, for: .ready))
+        #expect(await harness.runLinks == [original, replacement])
+        await connection.disconnect()
+    }
+
     @Test(arguments: [false, true])
     func retrySettlementCountsOnlyLiveProjection(qualifies: Bool) async throws {
         let clock = ConnectionTestClock()
@@ -212,6 +259,8 @@ private actor ConnectionHarness {
     private var signalContinuation: AsyncStream<DashSessionHandle.Signal>.Continuation?
     private var block = false
     private var linkWaiter: CheckedContinuation<DashLink?, Never>?
+    private var holdClose = false
+    private var closeWaiter: CheckedContinuation<Void, Never>?
     private var replacementAtOpen: DashLink?
     private var jumpClock: ConnectionTestClock?
     private(set) var runLinks: [DashLink] = []
@@ -238,6 +287,11 @@ private actor ConnectionHarness {
     func failNextRuns(_ count: Int) { failuresRemaining = count }
     func emit(_ signal: DashSessionHandle.Signal) { signalContinuation?.yield(signal) }
     func blockLink() { block = true }
+    func holdNextClose() { holdClose = true }
+    func releaseClose() {
+        closeWaiter?.resume()
+        closeWaiter = nil
+    }
     func replaceLinkOnNextOpen(_ link: DashLink) { replacementAtOpen = link }
     func jumpClockAfterRun(_ clock: ConnectionTestClock) { jumpClock = clock }
     func releaseLink(_ value: DashLink) {
@@ -278,11 +332,27 @@ private actor ConnectionHarness {
                 await self.closed()
             },
             events: { signals },
-            setTrafficPaused: { await self.setPaused($0) }
+            setTrafficPaused: { await self.setPaused($0) },
+            updateMedia: { _ in },
+            video: DashVideoDestination(
+                start: { continuation.yield(.projection(true)) },
+                stop: { continuation.yield(.projection(false)) },
+                configure: { _ in true },
+                enqueue: { _ in .accepted }
+            )
         )
     }
 
-    private func closed() { closeCount += 1 }
+    private func closed() async {
+        if holdClose {
+            holdClose = false
+            await withCheckedContinuation { continuation in
+                closeWaiter = continuation
+                requestContinuation.yield("close")
+            }
+        }
+        closeCount += 1
+    }
     private func setPaused(_ value: Bool) { pauseHistory.append(value) }
     private func run(link: DashLink, fails: Bool) throws {
         runLinks.append(link)

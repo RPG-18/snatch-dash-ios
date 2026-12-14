@@ -10,15 +10,17 @@ struct RTPPacketizerTests {
         exact.append(Data(repeating: 0x11, count: RTPPacketizer.maximumPayloadSize - 1))
         var oversized = Data([0x65])
         oversized.append(Data(repeating: 0xA7, count: RTPPacketizer.maximumPayloadSize))
-        var packetizer = RTPPacketizer(sequenceNumber: 10, timestampBase: 20, ssrc: 30)
+        let packetizer = RTPPacketizer(timestampBase: 20, ssrc: 30)
 
         let exactPackets = packetizer.packets(
             for: [ProcessedNAL(data: exact, endOfAccessUnit: true)],
-            presentationTime: .milliseconds(7)
+            presentationTime: .milliseconds(7),
+            startingAt: 10
         )
         let oversizedPackets = packetizer.packets(
             for: [ProcessedNAL(data: oversized, endOfAccessUnit: true)],
-            presentationTime: .milliseconds(8)
+            presentationTime: .milliseconds(8),
+            startingAt: 11
         )
 
         let exactPacket = try #require(exactPackets.first)
@@ -44,14 +46,15 @@ struct RTPPacketizerTests {
         let first = Data([0x41, 0x01])
         var last = Data([0x61])
         last.append(Data(repeating: 0xCC, count: RTPPacketizer.maximumPayloadSize * 2))
-        var packetizer = RTPPacketizer(sequenceNumber: 100, timestampBase: 4_000, ssrc: 0x0102_0304)
+        let packetizer = RTPPacketizer(timestampBase: 4_000, ssrc: 0x0102_0304)
 
         let packets = packetizer.packets(
             for: [
                 ProcessedNAL(data: first, endOfAccessUnit: false),
                 ProcessedNAL(data: last, endOfAccessUnit: true),
             ],
-            presentationTime: .milliseconds(250)
+            presentationTime: .milliseconds(250),
+            startingAt: 100
         )
 
         try #require(packets.count == 4)
@@ -66,25 +69,21 @@ struct RTPPacketizerTests {
 
     @Test("Sequence and 90 kHz timestamp wrap at their wire widths")
     func sequenceAndTimestampWrap() {
-        var packetizer = RTPPacketizer(
-            sequenceNumber: UInt16.max,
-            timestampBase: UInt32.max - 44,
-            ssrc: 7
-        )
+        let packetizer = RTPPacketizer(timestampBase: UInt32.max - 44, ssrc: 7)
         let nals = [
             ProcessedNAL(data: Data([0x41, 1]), endOfAccessUnit: false),
             ProcessedNAL(data: Data([0x41, 2]), endOfAccessUnit: true),
         ]
 
-        let wrapped = packetizer.packets(for: nals, presentationTime: .milliseconds(1))
+        let wrapped = packetizer.packets(for: nals, presentationTime: .milliseconds(1), startingAt: UInt16.max)
         let later = packetizer.packets(
             for: [ProcessedNAL(data: Data([0x41, 3]), endOfAccessUnit: true)],
-            presentationTime: .milliseconds(Int64(UInt32.max) + 3)
+            presentationTime: .milliseconds(Int64(UInt32.max) + 3),
+            startingAt: 1
         )
 
         #expect(wrapped.map(sequence(of:)) == [UInt16.max, 0])
         #expect(wrapped.map(timestamp(of:)) == [45, 45])
-        #expect(sequence(of: later[0]) == 1)
         #expect(timestamp(of: later[0]) == 135)
     }
 

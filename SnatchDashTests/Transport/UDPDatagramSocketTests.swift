@@ -293,6 +293,56 @@ struct UDPDatagramSocketTests {
         eventContinuation.finish()
     }
 
+    @Test("An invalidated codec cannot send after a paused gate or EAGAIN wait", arguments: [true, false])
+    func pendingCodecDatagramIsSkipped(waitAtTrafficGate: Bool) async throws {
+        let interfaceIndex = try loopbackInterfaceIndex()
+        let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+        let retry = ControlledWriteRetry(failFirstSend: !waitAtTrafficGate)
+        let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+        let gate = DashTrafficGate(onBlocked: { blockedContinuation.yield() })
+        gate.setPaused(waitAtTrafficGate)
+        let sender = try await UDPDatagramSocket.open(
+            interfaceIndex: interfaceIndex,
+            trafficGate: gate,
+            systemCalls: retry.systemCalls
+        )
+        let generation = DashCodecGeneration()
+        let pendingSend = Task {
+            try await sender.send(
+                Data([0xA1]), host: "127.0.0.1", port: receiver.localPort, codecGeneration: generation)
+        }
+
+        if waitAtTrafficGate {
+            var iterator = blocked.makeAsyncIterator()
+            _ = await iterator.next()
+        } else {
+            await retry.waitUntilWriteWait()
+        }
+
+        generation.invalidate()
+        gate.setPaused(false)
+        retry.makeWritable()
+
+        do {
+            #expect(try await pendingSend.value == .obsoleteCodecGeneration)
+            #expect(retry.sendAttempts == (waitAtTrafficGate ? 0 : 1))
+
+            let fresh = Data([0xB2])
+            let result = try await sender.send(
+                fresh, host: "127.0.0.1", port: receiver.localPort, codecGeneration: DashCodecGeneration())
+            #expect(result == .sent)
+            #expect(try await receiver.receive().data == fresh)
+        } catch {
+            await sender.close()
+            await receiver.close()
+            throw error
+        }
+
+        await sender.close()
+        await receiver.close()
+        blockedContinuation.finish()
+    }
+
     @Test func cancellationAndCloseCompleteWhileSocketIsPaused() async throws {
         let interfaceIndex = try loopbackInterfaceIndex()
         let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
@@ -423,21 +473,26 @@ private func sendOutcome(
 
 private final class ControlledWriteRetry: @unchecked Sendable {
     private let lock = NSLock()
-    private var shouldFail = true
+    private var shouldFail: Bool
+    private var attempts = 0
     private var writeContinuation: CheckedContinuation<Void, Never>?
     private var writable = false
     private let writeWaits: AsyncStream<Void>
     private let writeWaitContinuation: AsyncStream<Void>.Continuation
 
-    init() {
+    init(failFirstSend: Bool = true) {
+        shouldFail = failFirstSend
         (writeWaits, writeWaitContinuation) = AsyncStream.makeStream()
     }
+
+    var sendAttempts: Int { lock.withLock { attempts } }
 
     var systemCalls: UDPSocketSystemCalls {
         UDPSocketSystemCalls(
             failure: { [self] operation, _ in
                 guard operation == .send else { return nil }
                 return lock.withLock {
+                    attempts += 1
                     guard shouldFail else { return nil }
                     shouldFail = false
                     return EAGAIN

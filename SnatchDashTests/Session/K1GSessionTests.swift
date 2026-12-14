@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+#if DEBUG && os(iOS)
+    import os
+#endif
 @testable import SnatchDash
 
 private enum SessionRTPProbeError: Error {
@@ -54,7 +57,7 @@ private actor SessionRTPFactoryGate {
             sequenceNumber: 1,
             timestampBase: 2,
             ssrc: 3,
-            send: { _ in },
+            send: { _, _ in .sent },
             closeTransport: {
                 await self.recordClose()
             }
@@ -204,6 +207,104 @@ struct K1GSessionTests {
         await harness.session.close(farewell: false)
         harness.collector.cancel()
     }
+
+    #if DEBUG && os(iOS)
+        enum HeartbeatSendOutcome: CaseIterable, Sendable {
+            case sent, replacedObserver, closedTransport
+        }
+
+        @Test(arguments: HeartbeatSendOutcome.allCases)
+        func heartbeatAuditFollowsSuccessfulSend(_ outcome: HeartbeatSendOutcome) async throws {
+            let harness = try await makeReadySession()
+            defer { harness.collector.cancel() }
+            let audit = AcceptanceWireAudit()
+            let observed = OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>(initialState: [])
+            let replacement = OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>(initialState: [])
+            await harness.session.setAcceptanceObserver(Self.txObserver(observed), audit: audit)
+
+            do {
+                await harness.clock.waitForSleeper(requested: .milliseconds(250))
+                let previous = harness.clock.registrationCount(for: .milliseconds(250))
+                var sentCount = harness.sentCount
+                harness.clock.advance(by: .seconds(1))
+                try await waitForPendingCommand(.heartbeat(), transport: harness.transport, sentCount: &sentCount)
+                #expect(observed.withLock { $0.isEmpty })
+
+                if outcome == .replacedObserver {
+                    await harness.session.setAcceptanceObserver(Self.txObserver(replacement), audit: audit)
+                }
+                if outcome == .closedTransport {
+                    await harness.transport.close()
+                } else {
+                    try await permitCommand(.heartbeat(), transport: harness.transport, sentCount: &sentCount)
+                    await harness.clock.waitForRegistration(requested: .milliseconds(250), after: previous)
+                }
+            } catch {
+                await harness.session.close(farewell: false)
+                throw error
+            }
+
+            await harness.session.close(farewell: false)
+            #expect(observed.withLock { $0 } == (outcome == .sent ? [.heartbeatTX] : []))
+            #expect(replacement.withLock { $0.isEmpty })
+        }
+
+        private static func txObserver(
+            _ stages: OSAllocatedUnfairLock<[AcceptanceBackgroundStage]>
+        ) -> AcceptanceWireAudit.Observer {
+            { fact in
+                guard case .backgroundSample(let stage) = fact, stage == .heartbeatTX || stage == .controlTX else {
+                    return
+                }
+                stages.withLock { $0.append(stage) }
+            }
+        }
+
+        @Test("wire records identical button presses separately, each before its completed ACK")
+        func wireRecordsDuplicateButtons() async throws {
+            enum ButtonFact: Equatable, Sendable {
+                case received
+                case acknowledged
+            }
+
+            let harness = try await makeReadySession()
+            let audit = AcceptanceWireAudit()
+            let observed = OSAllocatedUnfairLock<[ButtonFact]>(initialState: [])
+            await harness.session.setAcceptanceObserver(
+                { fact in
+                    switch fact {
+                    case .buttonReceived(code: 0x09):
+                        observed.withLock { $0.append(.received) }
+                    case .buttonAcknowledged(code: 0x09):
+                        observed.withLock { $0.append(.acknowledged) }
+                    default:
+                        break
+                    }
+                },
+                audit: audit
+            )
+
+            let duplicate = (UInt8(0x09), UInt8(0x00), Data([0, 1, 0x09]))
+            // The sentinel ACK cannot start until both preceding buttons have completed.
+            await harness.transport.deliver(
+                incomingPacket([duplicate, duplicate, (0x09, 0x00, Data([0, 1, 0x0A]))])
+            )
+
+            var sentCount = harness.sentCount
+            try await waitForPendingCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received])
+            try await permitCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+
+            try await waitForPendingCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received, .acknowledged, .received])
+            try await permitCommand(.buttonAck(0x09), transport: harness.transport, sentCount: &sentCount)
+            try await waitForPendingCommand(.buttonAck(0x0A), transport: harness.transport, sentCount: &sentCount)
+            #expect(observed.withLock { $0 } == [.received, .acknowledged, .received, .acknowledged])
+
+            await harness.session.close(farewell: false)
+            harness.collector.cancel()
+        }
+    #endif
 
     @Test("auth reset allows five retries and clears the sixth")
     func authenticationRejectBudget() async throws {
@@ -1154,7 +1255,7 @@ struct K1GSessionTests {
                 sequenceNumber: 1,
                 timestampBase: 2,
                 ssrc: 3,
-                send: { _ in throw SessionRTPProbeError.failed },
+                send: { _, _ in throw SessionRTPProbeError.failed },
                 closeTransport: {}
             )
         }
@@ -1203,7 +1304,7 @@ struct K1GSessionTests {
                 sequenceNumber: 1,
                 timestampBase: 2,
                 ssrc: 3,
-                send: { _ in throw SessionRTPProbeError.failed },
+                send: { _, _ in throw SessionRTPProbeError.failed },
                 closeTransport: {
                     await closeGate.close()
                 }

@@ -6,6 +6,11 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A20000000000000000000001 /* ChangingFrames.h264 in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* ChangingFrames.h264 */; };
+		A20000000000000000000002 /* ChangingFrames.fixture.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* ChangingFrames.fixture.json */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		B10000000000000000000001 = {isa = PBXContainerItemProxy; containerPortal = A10000000000000000000009; proxyType = 1; remoteGlobalIDString = A10000000000000000000006; remoteInfo = SnatchDash; };
 /* End PBXContainerItemProxy section */
@@ -13,6 +18,8 @@
 /* Begin PBXFileReference section */
 		A10000000000000000000001 /* SnatchDash.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SnatchDash.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000002 /* SnatchDashTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SnatchDashTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000003 /* ChangingFrames.h264 */ = {isa = PBXFileReference; lastKnownFileType = file; name = ChangingFrames.h264; path = SnatchDashTests/Video/ChangingFrames.h264; sourceTree = SOURCE_ROOT; };
+		A20000000000000000000004 /* ChangingFrames.fixture.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = ChangingFrames.fixture.json; path = SnatchDashTests/Video/ChangingFrames.fixture.json; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -41,6 +48,8 @@
 			children = (
 				A10000000000000000000002 /* SnatchDash */,
 				B10000000000000000000003 /* SnatchDashTests */,
+				A20000000000000000000003 /* ChangingFrames.h264 */,
+				A20000000000000000000004 /* ChangingFrames.fixture.json */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -138,6 +147,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A20000000000000000000001 /* ChangingFrames.h264 in Resources */,
+				A20000000000000000000002 /* ChangingFrames.fixture.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -201,7 +212,9 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Snatch Dash";
+				INFOPLIST_FILE = SnatchDash-Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа скорости на дэше, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Подключение к дэшу мотоцикла: управление, обложки и передача изображения по Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -231,9 +244,16 @@
 				CODE_SIGN_ENTITLEMENTS = SnatchDash/SnatchDash.entitlements;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"$(inherited)",
+					ChangingFrames.h264,
+					ChangingFrames.fixture.json,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Snatch Dash";
+				INFOPLIST_FILE = SnatchDash-Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа скорости на дэше, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Подключение к дэшу мотоцикла: управление, обложки и передача изображения по Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

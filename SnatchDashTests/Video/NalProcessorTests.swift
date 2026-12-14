@@ -97,12 +97,11 @@ struct NalProcessorTests {
         #expect(nals.map(\.endOfAccessUnit) == [false, true])
 
         var reference = NalProcessor()
-        var packetizer = RTPPacketizer(sequenceNumber: 10, timestampBase: 20, ssrc: 30)
-        var referencePacketizer = RTPPacketizer(sequenceNumber: 10, timestampBase: 20, ssrc: 30)
+        let packetizer = RTPPacketizer(timestampBase: 20, ssrc: 30)
         #expect(
-            packetizer.packets(for: nals, presentationTime: .milliseconds(250))
-                == referencePacketizer.packets(
-                    for: reference.process(accessUnit), presentationTime: .milliseconds(250)
+            packetizer.packets(for: nals, presentationTime: .milliseconds(250), startingAt: 10)
+                == packetizer.packets(
+                    for: reference.process(accessUnit), presentationTime: .milliseconds(250), startingAt: 10
                 )
         )
     }

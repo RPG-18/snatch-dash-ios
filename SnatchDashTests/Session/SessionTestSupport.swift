@@ -528,8 +528,9 @@ func makeReadySession(
                 sequenceNumber: 10,
                 timestampBase: 20,
                 ssrc: 30,
-                send: { packet in
+                send: { packet, _ in
                     await rtpLog?.append(packet)
+                    return .sent
                 },
                 closeTransport: {
                     await rtpLog?.close()

@@ -6,9 +6,13 @@ struct DashConnectionSnapshot: Sendable, Equatable {
     }
     var phase: Phase = .idle
     var ssid = ""
+    var requestID: UUID?
     var message = "Не подключено"
     var projectionActive = false
     var lastButton: UInt8?
+    var videoState: DashVideoState = .stopped
+    var videoFailureCount: UInt64 = 0
+    var publication: UInt64 = 0
 }
 
 /// A session handle keeps lifecycle tests independent from system Wi-Fi and sockets.
@@ -22,6 +26,12 @@ struct DashSessionHandle: Sendable {
     var close: @Sendable (Bool) async -> Void
     var events: @Sendable () async -> AsyncStream<Signal>
     var setTrafficPaused: @Sendable (Bool) async -> Void
+    var updateMedia: @Sendable (K1GMediaSnapshot?) async -> Void
+    var video: DashVideoDestination
+    var terminalFailure: @Sendable () async -> String? = { nil }
+    #if DEBUG && os(iOS)
+        var setAcceptanceObserver: (@Sendable ((@Sendable (AcceptanceWireFact) -> Void)?) async -> Void)?
+    #endif
 }
 
 struct DashConnectionServices: Sendable {
@@ -55,10 +65,29 @@ actor DashConnection {
     private var projectionSince: Duration?
     private var retries = 0
     private var recoveryDeadline: Duration?
+    private let encoderFactory: DashVideoEncoderFactory
+    private var videoSource: DashFrameSource?
+    private var videoPipeline: DashVideoPipeline?
+    private var videoRevision: UInt64 = 0
 
-    init(services: DashConnectionServices, timing: DashTiming = .continuous) {
+    #if DEBUG && os(iOS)
+        private var acceptance: AcceptanceRecorder?
+        private var acceptanceLive: (renderer: any AcceptanceLiveRendering, softwareEncoder: Bool)?
+        private var acceptanceCommand = UUID()
+        private var fixture: (id: UUID, task: Task<Void, Never>, destination: DashVideoDestination)?
+        private var fixtureClosing: Task<Void, Never>?
+        private var acceptanceVideoClosing: Task<Void, Never>?
+        private var acceptanceLinkAvailable: Bool?
+        private var acceptanceFixtureStarted = false
+    #endif
+
+    init(
+        services: DashConnectionServices, timing: DashTiming = .continuous,
+        encoderFactory: @escaping DashVideoEncoderFactory = { DashVideoEncoder() }
+    ) {
         self.services = services
         self.timing = timing
+        self.encoderFactory = encoderFactory
     }
 
     func updates() -> AsyncStream<DashConnectionSnapshot> {
@@ -75,20 +104,31 @@ actor DashConnection {
 
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
 
+    func currentSnapshot() -> DashConnectionSnapshot { snapshot }
+
+    func requestsProjection(_ id: UUID) -> Bool { videoSource?.id == id }
+
     private func publish(_ phase: DashConnectionSnapshot.Phase, _ message: String) {
         if snapshot.phase != phase || snapshot.message != message { phaseRevision &+= 1 }
         snapshot.phase = phase
         snapshot.message = message
+        snapshot.publication &+= 1
         for continuation in subscribers.values { continuation.yield(snapshot) }
     }
 
-    func connect(ssid: String, password: String) {
+    func connect(ssid: String, password: String, requestID: UUID = UUID()) {
         guard !ssid.isEmpty, ssid.utf8.count <= 32 else {
             guard !desired else { return }
+            snapshot.requestID = nil
             publish(.failed, DashWiFiError.invalidSSID.localizedDescription)
             return
         }
         if desired, snapshot.ssid == ssid { return }
+        #if DEBUG && os(iOS)
+            acceptance?.record(.connectRequested)
+            acceptanceLinkAvailable = nil
+            acceptanceLive = nil
+        #endif
         generation &+= 1
         let token = generation
         desired = true
@@ -96,7 +136,9 @@ actor DashConnection {
         eventWorker?.cancel()
         deadlineWorker?.cancel()
         enqueueClose(farewell: true)
+        videoSource = nil
         snapshot.ssid = ssid
+        snapshot.requestID = requestID
         snapshot.projectionActive = false
         snapshot.lastButton = nil
         retries = 0
@@ -106,8 +148,127 @@ actor DashConnection {
         worker = Task { await self.work(ssid: ssid, password: password, token: token) }
     }
 
+    /// Attaches an app-owned source to the current connection, not to a visible view.
+    func startProjection(source: DashFrameSource) async throws {
+        try Task.checkCancellation()
+        guard desired, snapshot.phase == .ready, let current = session else {
+            throw DashVideoError.destinationUnavailable
+        }
+        let token = generation
+        let owner = sessionID
+        videoSource = source
+        let pipeline: DashVideoPipeline
+        if let existing = videoPipeline {
+            pipeline = existing
+        } else {
+            videoRevision &+= 1
+            let revision = videoRevision
+            let owner = sessionID
+            let factory: DashVideoEncoderFactory
+            #if DEBUG && os(iOS)
+                let live = acceptanceLive.flatMap { $0.renderer.source.id == source.id ? $0 : nil }
+                if live?.softwareEncoder == true {
+                    factory = { DashVideoEncoder(softwareOnly: true) }
+                } else {
+                    factory = encoderFactory
+                }
+            #else
+                factory = encoderFactory
+            #endif
+            pipeline = DashVideoPipeline(
+                destination: current.video, timing: timing, encoderFactory: factory,
+                stateChanged: { [weak self] state in
+                    await self?.videoChanged(state, sessionID: owner, revision: revision)
+                }
+            )
+            videoPipeline = pipeline
+            #if DEBUG && os(iOS)
+                if let acceptance, let renderer = live?.renderer {
+                    await pipeline.setAcceptanceDiagnostics(bind: { renderer.bind(streamID: $0) }) { stream, fact in
+                        acceptance.video(fact, session: owner, stream: stream)
+                    }
+                    guard desired, generation == token, sessionID == owner, videoPipeline === pipeline,
+                        videoSource?.id == source.id
+                    else { throw CancellationError() }
+                }
+            #endif
+        }
+        do {
+            // Await directly: caller cancellation reaches the pipeline's preparation handler.
+            try await pipeline.start(source: source)
+        } catch {
+            if generation == token, videoSource?.id == source.id, sessionID != owner || sessionFailure != nil {
+                throw CancellationError()
+            }
+            if generation == token, sessionID == owner, videoSource?.id == source.id,
+                error is CancellationError
+            {
+                videoSource = nil
+            }
+            throw error
+        }
+        guard desired, generation == token, sessionID == owner,
+            videoPipeline === pipeline, videoSource?.id == source.id
+        else { throw CancellationError() }
+    }
+
+    func stopProjection() async {
+        videoSource = nil
+        // Recovery can already have detached the pipeline and handed it to session teardown.
+        let retiring = closing
+        #if DEBUG && os(iOS)
+            acceptanceCommand = UUID()
+            acceptanceLive = nil
+            acceptance?.record(.stopRequested, session: session == nil ? nil : sessionID)
+            retireFixture()
+            if acceptance != nil || acceptanceVideoClosing != nil {
+                retireAcceptanceVideo()
+                await fixtureClosing?.value
+                await acceptanceVideoClosing?.value
+                await retiring?.value
+                return
+            }
+        #endif
+        await videoPipeline?.stop()
+        await retiring?.value
+    }
+
+    func updateMedia(_ media: K1GMediaSnapshot?) async {
+        guard desired, snapshot.phase == .ready, snapshot.projectionActive, let current = session else { return }
+        let owner = sessionID
+        await current.updateMedia(media)
+        guard sessionID == owner else { return }
+    }
+
+    private func videoChanged(_ state: DashVideoState, sessionID owner: UUID, revision: UInt64) async {
+        guard sessionID == owner, videoRevision == revision, let session else { return }
+        if case .failed = state {
+            // The producer can see the closed destination before the session event is forwarded.
+            let failure = sessionFailure
+            let terminal: String? = if let failure { failure } else { await session.terminalFailure() }
+            guard sessionID == owner, videoRevision == revision else { return }
+            if let message = sessionFailure ?? terminal {
+                snapshot.videoState = .stopped
+                if sessionFailure == nil {
+                    sessionEnded(message, owner: owner)
+                } else {
+                    publish(snapshot.phase, snapshot.message)
+                }
+                return
+            }
+            snapshot.videoFailureCount &+= 1
+            videoSource = nil
+        }
+        snapshot.videoState = state
+        publish(snapshot.phase, snapshot.message)
+    }
     func disconnect() async {
+        #if DEBUG && os(iOS)
+            acceptance?.record(.disconnectRequested, session: session == nil ? nil : sessionID)
+            acceptanceLive = nil
+        #endif
         generation &+= 1
+        videoSource = nil
         desired = false
         worker?.cancel()
         worker = nil
@@ -117,6 +278,7 @@ actor DashConnection {
         deadlineWorker = nil
         recoveryDeadline = nil
         snapshot.projectionActive = false
+        snapshot.requestID = nil
         publish(.disconnecting, "Отключение")
         enqueueClose(farewell: true)
         let token = generation
@@ -136,6 +298,9 @@ actor DashConnection {
         }
         guard returning, let current = session, let selectedLink = sessionLink else { return }
         let id = sessionID
+        #if DEBUG && os(iOS)
+            acceptance?.record(.foregroundCheck, session: id)
+        #endif
         await current.setTrafficPaused(true)
         guard desired, generation == token, sessionID == id else { return }
         let previousPhase = snapshot.phase
@@ -145,6 +310,10 @@ actor DashConnection {
         do {
             let currentLink = try await services.link(selectedLink.ssid)
             guard desired, generation == token, sessionID == id else { return }
+            #if DEBUG && os(iOS)
+                acceptance?.record(
+                    currentLink == selectedLink ? .foregroundLinkMatched : .linkChanged, session: id)
+            #endif
             if currentLink != selectedLink {
                 linkInvalidated = true
                 eventWorker?.cancel()
@@ -157,11 +326,16 @@ actor DashConnection {
                 await fail(DashWiFiError.deadlineExceeded.localizedDescription, token: token)
                 return
             }
+            await videoPipeline?.resume()
+            guard desired, generation == token, sessionID == id else { return }
             await current.setTrafficPaused(false)
             guard desired, generation == token, sessionID == id else { return }
             if phaseRevision == validationRevision { publish(previousPhase, previousMessage) }
         } catch {
             guard desired, generation == token, sessionID == id else { return }
+            #if DEBUG && os(iOS)
+                acceptance?.record(.failure, session: id, details: auditError(error))
+            #endif
             await fail(error.localizedDescription, token: token)
         }
     }
@@ -172,8 +346,23 @@ actor DashConnection {
 
     private func enqueueClose(farewell: Bool) {
         let old = session
+        #if DEBUG && os(iOS)
+            acceptanceCommand = UUID()
+            retireFixture()
+            let oldFixture = fixtureClosing
+            let oldVideo = acceptanceVideoClosing
+            let audit = acceptance
+            let owner = sessionID
+            let pendingOwner = openingID
+            if old != nil { audit?.record(.sessionClosing, session: owner) }
+        #endif
         let pending = opening
-        guard old != nil || pending != nil else { return }
+        let pipeline = videoPipeline
+        guard old != nil || pending != nil || pipeline != nil else { return }
+        pipeline?.invalidateSession()
+        videoRevision &+= 1
+        videoPipeline = nil
+        snapshot.videoState = .stopped
         session = nil
         sessionID = UUID()
         opening = nil
@@ -181,10 +370,20 @@ actor DashConnection {
         let prior = closing
         closing = Task {
             await prior?.value
-            if let old { await old.close(farewell) }
+            // Closing transport and producer together also unblocks a pending projection start.
+            await withTaskGroup(of: Void.self) { group in
+                if let old { group.addTask { await old.close(farewell) } }
+                if let pipeline { group.addTask { await pipeline.stop() } }
+            }
             if let pending, case .success(let opened) = await pending.result {
                 await opened.close(false)
             }
+            #if DEBUG && os(iOS)
+                await oldFixture?.value
+                await oldVideo?.value
+                if old != nil { audit?.record(.sessionClosed, session: owner) }
+                if let pendingOwner { audit?.record(.sessionClosed, session: pendingOwner) }
+            #endif
         }
     }
 
@@ -194,6 +393,9 @@ actor DashConnection {
         let currentEpisode = episode
         let deadline = timing.now() + .seconds(120)
         recoveryDeadline = deadline
+        #if DEBUG && os(iOS)
+            acceptance?.record(.deadline, details: .init(counts: ["budgetMs": 120_000]))
+        #endif
         deadlineWorker = Task {
             do {
                 try await timing.sleep(.seconds(120))
@@ -204,6 +406,9 @@ actor DashConnection {
 
     private func expire(token: UInt64, episode expected: UInt64) async {
         guard desired, token == generation, expected == episode, recoveryDeadline != nil else { return }
+        #if DEBUG && os(iOS)
+            acceptance?.record(.failure, details: auditError(DashWiFiError.deadlineExceeded))
+        #endif
         await fail(DashWiFiError.deadlineExceeded.localizedDescription, token: token)
     }
 
@@ -222,6 +427,7 @@ actor DashConnection {
         clearDeadline()
         snapshot.projectionActive = false
         enqueueClose(farewell: false)
+        if snapshot.phase == .ready { publish(.disconnecting, "Отключение") }
         await closing?.value
         guard generation == token else { return }
         publish(.failed, message)
@@ -250,14 +456,33 @@ actor DashConnection {
     ) async throws -> DashLink? {
         let link = try await services.link(ssid)
         guard valid(token) else { throw CancellationError() }
+        #if DEBUG && os(iOS)
+            if let acceptance, acceptanceLinkAvailable != (link != nil) {
+                acceptanceLinkAvailable = link != nil
+                acceptance.record(link == nil ? .linkUnconfirmed : .linkMatched)
+            }
+        #endif
         if let link { return link }
         if recoveryDeadline == nil { armDeadline(token: token) }
         let mayJoin = lastJoin.map { timing.now() - $0 >= .seconds(15) } ?? true
         if foreground, mayJoin {
             publish(.joining, "Подтвердите подключение к Wi-Fi")
             lastJoin = timing.now()
-            try await services.join(ssid, password)
-            guard valid(token) else { throw CancellationError() }
+            #if DEBUG && os(iOS)
+                acceptance?.record(.joinRequested)
+            #endif
+            do {
+                try await services.join(ssid, password)
+                guard valid(token) else { throw CancellationError() }
+                #if DEBUG && os(iOS)
+                    acceptance?.record(.joinSucceeded)
+                #endif
+            } catch {
+                #if DEBUG && os(iOS)
+                    if valid(token) { acceptance?.record(.joinFailed, details: auditError(error)) }
+                #endif
+                throw error
+            }
         }
         publish(
             foreground ? .awaitingLink : .awaitingForeground,
@@ -272,6 +497,9 @@ actor DashConnection {
         guard valid(token) else { throw CancellationError() }
         publish(.handshaking, "Авторизация K1G")
         let openID = UUID()
+        #if DEBUG && os(iOS)
+            acceptance?.record(.sessionOpening, session: openID)
+        #endif
         let operation = Task { try await services.open(link) }
         openingID = openID
         opening = operation
@@ -282,6 +510,9 @@ actor DashConnection {
             if openingID == openID {
                 opening = nil
                 openingID = nil
+                #if DEBUG && os(iOS)
+                    acceptance?.record(.sessionOpenFailed, session: openID, details: auditError(error))
+                #endif
             }
             throw error
         }
@@ -298,11 +529,25 @@ actor DashConnection {
         sessionLink = link
         sessionFailure = nil
         projectionSince = nil
-        sessionID = UUID()
+        sessionID = openID
         let currentSession = sessionID
+        #if DEBUG && os(iOS)
+            acceptance?.record(.sessionOpened, session: openID)
+            if let acceptance { await attachAudit(acceptance, to: opened, owner: openID) }
+            guard valid(token), sessionID == openID else { throw CancellationError() }
+        #endif
+        try await finishOpening(opened, link: link, token: token, currentSession: currentSession)
+    }
+
+    private func finishOpening(
+        _ opened: DashSessionHandle, link: DashLink, token: UInt64, currentSession: UUID
+    ) async throws {
         let confirmedLink = try await services.link(link.ssid)
         guard valid(token), sessionID == currentSession else { throw CancellationError() }
         guard confirmedLink == link else {
+            #if DEBUG && os(iOS)
+                acceptance?.record(.linkChanged, session: currentSession)
+            #endif
             linkInvalidated = true
             enqueueClose(farewell: false)
             await closing?.value
@@ -311,6 +556,9 @@ actor DashConnection {
         if let deadline = recoveryDeadline, timing.now() >= deadline {
             throw DashWiFiError.deadlineExceeded
         }
+        #if DEBUG && os(iOS)
+            acceptance?.record(.linkMatched, session: currentSession)
+        #endif
         let events = await opened.events()
         guard valid(token), sessionID == currentSession else { throw CancellationError() }
         eventWorker = Task {
@@ -327,6 +575,19 @@ actor DashConnection {
         if let failure = sessionFailure { throw ConnectionFailure(message: failure) }
         clearDeadline()
         publish(.ready, "K1G готов. Наличие изображения проверяется отдельно.")
+        #if DEBUG && os(iOS)
+            acceptance?.record(.ready, session: currentSession)
+        #endif
+        await restartVideoIfRequested()
+    }
+
+    private func restartVideoIfRequested() async {
+        guard let source = videoSource else { return }
+        do {
+            try await startProjection(source: source)
+        } catch {
+            // Producer errors are published separately; K1G errors still reach monitorSession.
+        }
     }
 
     private func monitorSession(link: DashLink, token: UInt64) async throws {
@@ -339,15 +600,18 @@ actor DashConnection {
             let currentLink = try await services.link(link.ssid)
             guard valid(token) else { return }
             if currentLink != link {
+                #if DEBUG && os(iOS)
+                    acceptance?.record(.linkChanged, session: sessionID)
+                    acceptanceLinkAvailable = nil
+                #endif
                 eventWorker?.cancel()
-                enqueueClose(farewell: false)
-                await closing?.value
-                guard valid(token) else { return }
                 snapshot.projectionActive = false
                 projectionSince = nil
                 retries = 0
                 armDeadline(token: token)
+                enqueueClose(farewell: false)
                 publish(.recovering, "Wi-Fi изменился. Ожидание сети дэша")
+                await closing?.value
                 return
             }
             settleProjection()
@@ -363,13 +627,17 @@ actor DashConnection {
 
     private func recover(from error: any Error, token: UInt64) async -> Bool {
         guard valid(token) else { return false }
+        #if DEBUG && os(iOS)
+            acceptance?.record(.failure, session: session == nil ? nil : sessionID, details: auditError(error))
+        #endif
         eventWorker?.cancel()
-        enqueueClose(farewell: false)
-        await closing?.value
-        guard valid(token) else { return false }
         settleProjection()
         snapshot.projectionActive = false
         projectionSince = nil
+        enqueueClose(farewell: false)
+        if snapshot.phase == .ready { publish(.recovering, "Восстановление K1G") }
+        await closing?.value
+        guard valid(token) else { return false }
         if linkInvalidated {
             linkInvalidated = false
             retries = 0
@@ -387,12 +655,26 @@ actor DashConnection {
         } else {
             retries += 1
             guard retries <= 4 else {
+                #if DEBUG && os(iOS)
+                    acceptance?.record(.retryExhausted, details: .init(counts: ["limit": 4]))
+                #endif
                 await fail(
                     "\(DashWiFiError.retryBudgetExceeded.localizedDescription) \(error.localizedDescription)",
                     token: token)
                 return false
             }
             if recoveryDeadline == nil { armDeadline(token: token) }
+            #if DEBUG && os(iOS)
+                if let acceptance {
+                    var details = auditError(error)
+                    details.counts["retry"] = Int64(retries)
+                    details.counts["limit"] = 4
+                    if let deadline = recoveryDeadline {
+                        details.counts["remainingMs"] = (deadline - timing.now()).components.seconds * 1000
+                    }
+                    acceptance.record(.retry, details: details)
+                }
+            #endif
             publish(.recovering, "Повтор K1G \(retries)/4: \(error.localizedDescription)")
         }
         do {
@@ -407,6 +689,9 @@ actor DashConnection {
         guard desired, generation == token, sessionID == expected else { return }
         switch event {
         case .projection(let active):
+            #if DEBUG && os(iOS)
+                if fixture != nil, active { snapshot.videoState = .running }
+            #endif
             if !active { settleProjection() }
             snapshot.projectionActive = active
             projectionSince = active ? timing.now() : nil
@@ -415,14 +700,156 @@ actor DashConnection {
             snapshot.lastButton = code
             publish(snapshot.phase, snapshot.message)
         case .ended(let message):
-            settleProjection()
-            projectionSince = nil
-            snapshot.projectionActive = false
-            sessionFailure = message
-            publish(.recovering, message)
+            sessionEnded(message, owner: expected)
         }
     }
+
+    private func sessionEnded(_ message: String, owner: UUID) {
+        guard sessionFailure == nil else { return }
+        videoPipeline?.invalidateSession()
+        #if DEBUG && os(iOS)
+            acceptance?.record(.sessionEnded, session: owner)
+        #endif
+        settleProjection()
+        projectionSince = nil
+        snapshot.projectionActive = false
+        sessionFailure = message
+        publish(.recovering, message)
+    }
 }
+
+#if DEBUG && os(iOS)
+    extension DashConnection {
+        func setAcceptance(_ recorder: AcceptanceRecorder?) async {
+            acceptance = recorder
+            acceptanceLinkAvailable = nil
+            guard let session else { return }
+            if let recorder {
+                await attachAudit(recorder, to: session, owner: sessionID)
+            } else {
+                await session.setAcceptanceObserver?(nil)
+            }
+        }
+
+        private func attachAudit(_ recorder: AcceptanceRecorder, to session: DashSessionHandle, owner: UUID) async {
+            await session.setAcceptanceObserver? { recorder.wire($0, session: owner) }
+        }
+
+        func startAcceptanceLive(_ renderer: any AcceptanceLiveRendering, softwareEncoder: Bool = false) async throws {
+            let request = try await prepareAcceptanceProjection()
+            try checkAcceptanceProjection(request)
+            acceptanceLive = (renderer, softwareEncoder)
+            try await startProjection(source: renderer.source)
+        }
+
+        func startAcceptanceFixture(_ stimulus: AcceptanceFixture) async throws {
+            let request = try await prepareAcceptanceProjection()
+            try checkAcceptanceProjection(request)
+            guard let current = session, let audit = acceptance else { throw CancellationError() }
+            let owner = sessionID
+            let stream = UUID()
+            let destination = current.video
+            let playback = DashVideoDestination(
+                start: {
+                    try await destination.start()
+                    try Task.checkCancellation()
+                    try await self.fixtureDidStart(id: stream, owner: owner)
+                    audit.startStream(.fixtureStarted, session: owner, stream: stream)
+                },
+                stop: destination.stop, configure: destination.configure, enqueue: destination.enqueue
+            )
+            snapshot.videoState = .preparing
+            publish(snapshot.phase, snapshot.message)
+            let task = Task {
+                do {
+                    try await stimulus.play(to: playback, timing: timing)
+                    try Task.checkCancellation()
+                    self.fixtureFailed(id: stream, owner: owner)
+                } catch {
+                    if !Task.isCancelled { self.fixtureFailed(id: stream, owner: owner) }
+                }
+            }
+            fixture = (stream, task, destination)
+        }
+
+        private func prepareAcceptanceProjection() async throws -> UUID {
+            guard acceptance != nil, desired, snapshot.phase == .ready, session != nil else {
+                throw DashVideoError.destinationUnavailable
+            }
+            let request = UUID()
+            acceptanceCommand = request
+            acceptanceLive = nil
+            videoSource = nil
+            retireFixture()
+            retireAcceptanceVideo()
+            let fixtureStop = fixtureClosing
+            let liveStop = acceptanceVideoClosing
+            await fixtureStop?.value
+            await liveStop?.value
+            return request
+        }
+
+        private func checkAcceptanceProjection(_ request: UUID) throws {
+            try Task.checkCancellation()
+            guard request == acceptanceCommand, desired, snapshot.phase == .ready, session != nil else {
+                throw CancellationError()
+            }
+        }
+
+        private func retireAcceptanceVideo() {
+            guard let pipeline = videoPipeline else { return }
+            pipeline.invalidateSession()
+            videoPipeline = nil
+            videoRevision &+= 1
+            snapshot.videoState = .stopped
+            publish(snapshot.phase, snapshot.message)
+            acceptanceVideoClosing = Task { await pipeline.stop() }
+        }
+
+        private func fixtureDidStart(id: UUID, owner: UUID) throws {
+            guard fixture?.id == id, sessionID == owner else { throw CancellationError() }
+            acceptanceFixtureStarted = true
+        }
+
+        private func retireFixture() {
+            guard let old = fixture else { return }
+            let started = acceptanceFixtureStarted
+            acceptanceFixtureStarted = false
+            fixture = nil
+            old.task.cancel()
+            let audit = acceptance
+            let owner = sessionID
+            snapshot.videoState = .stopped
+            fixtureClosing = Task {
+                await old.destination.stop()
+                await old.task.value
+                if !started { await old.destination.stop() }
+                audit?.endStream(.fixtureStopped, session: owner, stream: old.id)
+            }
+        }
+
+        private func fixtureFailed(id: UUID, owner: UUID) {
+            guard fixture?.id == id, owner == sessionID else { return }
+            acceptance?.record(.fixtureFailed, session: owner, stream: id)
+            retireFixture()
+            snapshot.videoState = .failed("Передача эталона H.264 остановилась")
+            publish(snapshot.phase, snapshot.message)
+        }
+
+        private func auditError(_ error: any Error) -> AcceptanceEvent.Details {
+            switch error as? DashWiFiError {
+            case .configurationFailed(let code):
+                .init(counts: ["code": Int64(code)], codes: ["reason": "wifiConfiguration"])
+            case .foregroundRequired: .init(codes: ["reason": "foregroundRequired"])
+            case .userDenied: .init(codes: ["reason": "joinDenied"])
+            case .invalidSSID: .init(codes: ["reason": "invalidSSID"])
+            case .deadlineExceeded: .init(codes: ["reason": "deadlineExceeded"])
+            case .retryBudgetExceeded: .init(codes: ["reason": "retryBudgetExceeded"])
+            case nil: .init(codes: ["reason": "sessionOrTransport"])
+            }
+        }
+    }
+#endif
 
 private struct ConnectionFailure: Error, LocalizedError {
     var message: String
