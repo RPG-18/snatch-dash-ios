@@ -326,6 +326,242 @@ struct DashVideoEncoderTests {
             }
         }
 
+        enum RecoverySignal: Sendable {
+            case submit, callback, both
+
+            var operation: String { self == .callback ? "compression callback" : "encode frame" }
+        }
+
+        @Test(
+            "One replacement drops old callbacks and retains loaned slots",
+            arguments: [RecoverySignal.submit, .callback, .both]
+        )
+        func recoversOnce(_ signal: RecoverySignal) async throws {
+            let pending = PendingCallbacks()
+            let encoder = recoveryEncoder(pending, signal: signal)
+            #if os(iOS)
+                let events = observeRecovery(encoder)
+            #endif
+            try await withEncoder(encoder) { encoder in
+                let source = Self.recoverySource(allowed: { true })
+                var iterator = encoder.output.makeAsyncIterator()
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                try pending.complete(index: 0)
+                let first = try #require(await iterator.next())
+                let former = try #require(first.codecGeneration)
+                #expect(former.isValid)
+
+                try #require(
+                    await encoder.submit(
+                        source: source, presentationTime: .milliseconds(500), profile: .moving, epoch: 5))
+                if signal == .callback { pending.fail(index: 1, status: kVTInvalidSessionErr) }
+                await encoder.acknowledge(0)  // barrier after the asynchronous error
+                #expect(!former.isValid)
+                pending.fail(index: 1, status: kVTInvalidSessionErr)
+                try pending.complete(index: 1)
+
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(1), profile: .moving, epoch: 5))
+                #expect(pending.forcedKeyFrame(index: 2))
+                var sps = AVCFixture.sps
+                sps[3] = 0x1F
+                try pending.complete(index: 2, sps: sps)
+                let resumed = try #require(await iterator.next())
+                let current = try #require(resumed.codecGeneration)
+                #expect(current !== former && current.isValid)
+                #expect(resumed.id > first.id + 1)
+                #expect(resumed.epoch == first.epoch)
+                #expect(resumed.accessUnit.presentationTime == .seconds(1))
+                #expect(resumed.accessUnit.isKeyFrame)
+                #expect(resumed.configuration == AVCFixture.annexB([Data(sps), Data(AVCFixture.pps)]))
+
+                // The old loan still costs a slot; neither late callback may free it.
+                #expect(
+                    try await !encoder.submit(
+                        source: source, presentationTime: .seconds(2), profile: .moving, epoch: 5))
+                await encoder.acknowledge(first.id)
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(2), profile: .moving, epoch: 5))
+                pending.fail(index: 3, status: kVTInvalidSessionErr)
+                await #expect(throws: DashVideoError.codec("compression callback", kVTInvalidSessionErr)) {
+                    try await iterator.next()
+                }
+                #if os(iOS)
+                    #expect(
+                        events.withLock { $0 } == [
+                            .init(operation: signal.operation, status: kVTInvalidSessionErr, outcome: "started"),
+                            .init(operation: signal.operation, status: kVTInvalidSessionErr, outcome: "succeeded"),
+                        ])
+                #endif
+            }
+        }
+
+        @Test("Replacement discards a completed but unyielded old frame")
+        func discardsOldOrderedCompletion() async throws {
+            let pending = PendingCallbacks()
+            try await withEncoder(recoveryEncoder(pending, signal: .callback)) { encoder in
+                let source = Self.recoverySource(allowed: { true })
+                var iterator = encoder.output.makeAsyncIterator()
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                try pending.complete(index: 0)
+                let first = try #require(await iterator.next())
+                await encoder.acknowledge(first.id)
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(1), profile: .idle, epoch: 5))
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(2), profile: .idle, epoch: 5))
+                try pending.complete(index: 2)
+                pending.fail(index: 1, status: kVTInvalidSessionErr)
+                try pending.complete(index: 1)
+
+                // Both unyielded slots must be immediately reusable.
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(3), profile: .idle, epoch: 5))
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(4), profile: .idle, epoch: 5))
+                try pending.complete(index: 3)
+                let resumed = try #require(await iterator.next())
+                #expect(resumed.id > first.id + 2)
+                #expect(resumed.accessUnit.presentationTime == .seconds(3))
+                #expect(resumed.accessUnit.isKeyFrame)
+            }
+        }
+
+        enum TerminalInvalidation: Sendable {
+            case beforeFirstOutput, parameterError, noGate, deniedGate
+
+            var status: OSStatus { self == .parameterError ? kVTParameterErr : kVTInvalidSessionErr }
+        }
+
+        @Test(
+            "Prior output, the exact VT status and active ownership are required",
+            arguments: [TerminalInvalidation.beforeFirstOutput, .parameterError, .noGate, .deniedGate]
+        )
+        func terminalInvalidation(_ reason: TerminalInvalidation) async throws {
+            let pending = PendingCallbacks()
+            try await withEncoder(recoveryEncoder(pending, signal: .callback)) { encoder in
+                let allowed: (@Sendable () -> Bool)? =
+                    reason == .noGate ? nil : { @Sendable in reason != .deniedGate }
+                let source = Self.recoverySource(allowed: allowed)
+                var iterator = encoder.output.makeAsyncIterator()
+                var failingIndex = 0
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                if reason != .beforeFirstOutput {
+                    try pending.complete(index: 0)
+                    let first = try #require(await iterator.next())
+                    await encoder.acknowledge(first.id)
+                    try #require(
+                        await encoder.submit(source: source, presentationTime: .seconds(1), profile: .idle, epoch: 5))
+                    failingIndex = 1
+                }
+                pending.fail(index: failingIndex, status: reason.status)
+                await #expect(throws: DashVideoError.codec("compression callback", reason.status)) {
+                    try await iterator.next()
+                }
+            }
+        }
+
+        @Test("The discarded submission's PTS cannot be reused")
+        func recoveryDoesNotReusePTS() async throws {
+            let pending = PendingCallbacks()
+            try await withEncoder(recoveryEncoder(pending, signal: .submit)) { encoder in
+                let source = Self.recoverySource(allowed: { true })
+                var iterator = encoder.output.makeAsyncIterator()
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                try pending.complete(index: 0)
+                let first = try #require(await iterator.next())
+                await encoder.acknowledge(first.id)
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(1), profile: .idle, epoch: 5))
+                await #expect(throws: DashVideoError.invalidOutput("non-increasing presentation timestamp")) {
+                    try await encoder.submit(source: source, presentationTime: .seconds(1), profile: .idle, epoch: 5)
+                }
+            }
+        }
+
+        enum ReplacementDuringPreparation: Sendable {
+            case activeOwner, retireOnSuccess, retireOnFailure
+
+            var retireOwner: Bool { self != .activeOwner }
+            var failPreparation: Bool { self != .retireOnSuccess }
+        }
+
+        @Test(
+            "Ownership revoked during preparation wins over either VT result",
+            arguments: [ReplacementDuringPreparation.activeOwner, .retireOnSuccess, .retireOnFailure]
+        )
+        func replacementDuringPreparation(_ scenario: ReplacementDuringPreparation) async throws {
+            let pending = PendingCallbacks()
+            let preparation = RecoveryPreparation(failPreparation: scenario.failPreparation)
+            defer { preparation.latch.release() }
+            let encoder = recoveryEncoder(pending, signal: .submit, prepareFrames: preparation.prepare)
+            #if os(iOS)
+                let events = observeRecovery(encoder)
+            #endif
+            try await withEncoder(encoder) { encoder in
+                let source = Self.recoverySource(allowed: { preparation.isAllowed })
+                var iterator = encoder.output.makeAsyncIterator()
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                try pending.complete(index: 0)
+                let first = try #require(await iterator.next())
+                await encoder.acknowledge(first.id)
+
+                let submission = Task {
+                    try await encoder.submit(source: source, presentationTime: .seconds(1), profile: .moving, epoch: 5)
+                }
+                var entered = preparation.latch.entered.makeAsyncIterator()
+                _ = await entered.next()
+                if scenario.retireOwner { preparation.retire() }
+                preparation.latch.release()
+
+                if scenario.retireOwner {
+                    #expect(try await submission.value)
+                    await encoder.close()
+                    #expect(try await iterator.next() == nil)
+                } else {
+                    let failure = DashVideoError.codec("prepare session", kVTParameterErr)
+                    await #expect(throws: failure) { try await submission.value }
+                    await #expect(throws: failure) { try await iterator.next() }
+                }
+                #if os(iOS)
+                    #expect(
+                        events.withLock { $0 } == [
+                            .init(operation: "encode frame", status: kVTInvalidSessionErr, outcome: "started"),
+                            .init(
+                                operation: "encode frame", status: kVTInvalidSessionErr,
+                                outcome: scenario.retireOwner ? "cancelled" : "failed"),
+                        ])
+                #endif
+            }
+        }
+
+        private func recoveryEncoder(
+            _ pending: PendingCallbacks, signal: RecoverySignal,
+            prepareFrames: DashVideoEncoder.PrepareFrames? = nil
+        ) -> DashVideoEncoder {
+            DashVideoEncoder(
+                encodeFrame: { _, _, timestamp, properties, flags, callback in
+                    let key = kVTEncodeFrameOptionKey_ForceKeyFrame as String
+                    let forced = (properties as? [String: Bool])?[key] == true
+                    let index = pending.append(timestamp: timestamp, callback: callback, forcedKeyFrame: forced)
+                    if index == 1, signal != .callback {
+                        if signal == .both { callback(kVTInvalidSessionErr, [], nil) }
+                        return kVTInvalidSessionErr
+                    }
+                    flags.pointee = .asynchronous
+                    return noErr
+                }, prepareFrames: prepareFrames)
+        }
+
+        private static func recoverySource(allowed: (@Sendable () -> Bool)?) -> DashFrameSource {
+            DashFrameSource(codecRecoveryAllowed: allowed, draw: source.draw)
+        }
+
         @Test("The first actual encoded output must contain an IDR")
         func missingFirstIDR() async throws {
             let encoder = DashVideoEncoder(encodeFrame: { _, _, timestamp, _, _, callback in
@@ -402,6 +638,23 @@ struct DashVideoEncoderTests {
                 }
             }
 
+            private struct RecoveryEvent: Equatable, Sendable {
+                let operation: String
+                let status: OSStatus
+                let outcome: String
+            }
+
+            private func observeRecovery(_ encoder: DashVideoEncoder) -> OSAllocatedUnfairLock<[RecoveryEvent]> {
+                let events = OSAllocatedUnfairLock<[RecoveryEvent]>(initialState: [])
+                encoder.setAcceptanceSink { fact in
+                    if case .codecRecovery(let operation, let status, let outcome) = fact {
+                        let event = RecoveryEvent(operation: operation, status: status, outcome: outcome.rawValue)
+                        events.withLock { $0.append(event) }
+                    }
+                }
+                return events
+            }
+
             private func observeOutput(_ encoder: DashVideoEncoder) -> OSAllocatedUnfairLock<Int> {
                 let count = OSAllocatedUnfairLock(initialState: 0)
                 encoder.setAcceptanceSink { fact in
@@ -445,19 +698,30 @@ struct DashVideoEncoderTests {
 }
 
 #if DEBUG
-    /// Tests retain only two callbacks, independently of the codec queue. The lock protects the
-    /// array and each immutable timestamp/Sendable handler is copied out before invoking it.
+    /// The lock protects the callback history; each immutable entry is copied out before invocation.
     private final class PendingCallbacks: @unchecked Sendable {
         private struct Pending {
             let timestamp: CMTime
             let callback: VTCompressionOutputHandler
+            let forcedKeyFrame: Bool
         }
 
         private let lock = NSLock()
         private var pending: [Pending] = []
 
-        func append(timestamp: CMTime, callback: @escaping VTCompressionOutputHandler) {
-            lock.withLock { pending.append(Pending(timestamp: timestamp, callback: callback)) }
+        @discardableResult
+        func append(
+            timestamp: CMTime, callback: @escaping VTCompressionOutputHandler, forcedKeyFrame: Bool = false
+        ) -> Int {
+            lock.withLock {
+                let index = pending.count
+                pending.append(Pending(timestamp: timestamp, callback: callback, forcedKeyFrame: forcedKeyFrame))
+                return index
+            }
+        }
+
+        func forcedKeyFrame(index: Int) -> Bool {
+            lock.withLock { pending[index].forcedKeyFrame }
         }
 
         func complete(index: Int, sps: [UInt8] = AVCFixture.sps) throws {
@@ -470,9 +734,40 @@ struct DashVideoEncoderTests {
             result.callback(status, [], nil)
         }
     }
+
+    /// Only rebuilding waits on the latch, so the test can revoke ownership before VT returns.
+    private final class RecoveryPreparation: @unchecked Sendable {
+        let latch = DrawCancellationGate()
+        private let failPreparation: Bool
+        private let lock = NSLock()
+        private var invocationCount = 0
+        private var allowed = true
+
+        init(failPreparation: Bool) {
+            self.failPreparation = failPreparation
+        }
+
+        var isAllowed: Bool { lock.withLock { allowed } }
+
+        func retire() {
+            lock.withLock { allowed = false }
+        }
+
+        func prepare(_ session: VTCompressionSession) -> OSStatus {
+            let first = lock.withLock {
+                invocationCount += 1
+                return invocationCount == 1
+            }
+            if !first {
+                latch.draw()
+                if failPreparation { return kVTParameterErr }
+            }
+            return VTCompressionSessionPrepareToEncodeFrames(session)
+        }
+    }
 #endif
 
-/// The wait runs only inside the encoder's dispatch-queue draw, never on a cooperative executor.
+/// The wait runs only inside the encoder's dispatch queue, never on a cooperative executor.
 /// NSCondition protects release; the stream lets the async test cancel at that exact boundary.
 private final class DrawCancellationGate: @unchecked Sendable {
     let entered: AsyncStream<Void>

@@ -12,7 +12,7 @@
         case deadline, retry, retryExhausted, failure
         case buttonReceived, buttonAcknowledged, artworkRequested, artworkCompleted, artworkCancelled, traffic
         case fixtureStarted, fixtureStopped, fixtureFailed, liveStarted, liveStopped, liveFailed
-        case encoderRequested, encoderSelected, requestedProfile, codecFormat, encodedSample
+        case encoderRequested, encoderSelected, requestedProfile, codecFormat, encodedSample, codecRecovery
         case stimulusError, sceneRequested
         case rideRequested, rideLocationStarted, rideFirstFix, rideStopped
         case backgroundDiagnostics
@@ -157,6 +157,10 @@
         ) {
             state.withLock { state in
                 guard state.accepting, restricted == nil || restricted == state.scope else { return }
+                var details = details
+                if fact == .codecRecovery, let background = state.background {
+                    details.counts["backgroundStartMs"] = background.start
+                }
                 emit(
                     fact, scope: state.scope, session: session, stream: stream ?? session.flatMap { state.streams[$0] },
                     details: details, source: source, checkpoint: checkpoint)
@@ -277,6 +281,14 @@
                 details.codes["operation"] = operation
                 details.counts["status"] = status.map(Int64.init)
                 record(.videoFailure, session: session, stream: stream, details: details)
+            case .codecRecovery(let operation, let status, let outcome):
+                record(
+                    .codecRecovery, session: session, stream: stream,
+                    details: .init(
+                        counts: ["status": Int64(status)],
+                        codes: [
+                            "operation": operation, "outcome": outcome.rawValue,
+                        ]))
             case .profileRequested(let fps, let bitrate, let ptsMs):
                 record(
                     .requestedProfile, session: session, stream: stream,

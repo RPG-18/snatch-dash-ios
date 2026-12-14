@@ -32,6 +32,11 @@ extension DashTransportError: LocalizedError {
     }
 }
 
+enum DashDatagramSendResult: Sendable, Equatable {
+    case sent
+    case obsoleteCodecGeneration
+}
+
 protocol DashDatagramSending: Sendable {
     func send(_ data: Data, host: String, port: UInt16) async throws
     func close() async
@@ -54,7 +59,7 @@ actor UDPDatagramSocket: DashDatagramSending, DashDatagramReceiving {
     private var pendingSendIndex = 0
     private var sendLoopRunning = false
     private var sendLoopTask: Task<Void, Never>?
-    private var currentSendOperation: Task<Void, Error>?
+    private var currentSendOperation: Task<DashDatagramSendResult, Error>?
 
     private init(core: SocketCore, localPort: UInt16, trafficGate: DashTrafficGate?) {
         self.core = core
@@ -180,20 +185,30 @@ actor UDPDatagramSocket: DashDatagramSending, DashDatagramReceiving {
     }
 
     func send(_ data: Data, host: String, port: UInt16) async throws {
-        let cancellation = DashSendCancellation()
-        try await withTaskCancellationHandler {
+        _ = try await send(data, host: host, port: port, codecGeneration: nil)
+    }
+
+    func send(
+        _ data: Data,
+        host: String,
+        port: UInt16,
+        codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult {
+        let cancellation = DashSendCancellation<DashDatagramSendResult>()
+        return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             guard !isClosed else {
                 throw DashTransportError.closed
             }
 
-            try await withCheckedThrowingContinuation { continuation in
+            return try await withCheckedThrowingContinuation { continuation in
                 cancellation.installCompletion(continuation)
                 pendingSends.append(
                     PendingSend(
                         data: data,
                         host: host,
                         port: port,
+                        codecGeneration: codecGeneration,
                         cancellation: cancellation
                     )
                 )
@@ -300,21 +315,17 @@ actor UDPDatagramSocket: DashDatagramSending, DashDatagramReceiving {
                 continue
             }
 
-            let operation = Task {
-                try await sendImmediately(pending.data, host: pending.host, port: pending.port)
-            }
+            let operation = Task { try await sendImmediately(pending) }
             currentSendOperation = operation
             pending.cancellation.install {
                 operation.cancel()
             }
             do {
-                try await operation.value
+                let result = try await operation.value
                 currentSendOperation = nil
-                pending.cancellation.clear()
-                pending.cancellation.resume()
+                pending.cancellation.resume(returning: result)
             } catch {
                 currentSendOperation = nil
-                pending.cancellation.clear()
                 pending.cancellation.resume(throwing: error)
             }
         }
@@ -324,75 +335,50 @@ actor UDPDatagramSocket: DashDatagramSending, DashDatagramReceiving {
         sendLoopTask = nil
     }
 
-    private func sendImmediately(_ data: Data, host: String, port: UInt16) async throws {
+    private func sendImmediately(_ pending: PendingSend) async throws -> DashDatagramSendResult {
         var destination = sockaddr_in()
         destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         destination.sin_family = sa_family_t(AF_INET)
-        destination.sin_port = port.bigEndian
-        guard host.withCString({ inet_pton(AF_INET, $0, &destination.sin_addr) }) == 1 else {
-            throw DashTransportError.invalidIPv4(host)
+        destination.sin_port = pending.port.bigEndian
+        guard pending.host.withCString({ inet_pton(AF_INET, $0, &destination.sin_addr) }) == 1 else {
+            throw DashTransportError.invalidIPv4(pending.host)
         }
 
         while true {
             try Task.checkCancellation()
             let descriptor = try core.descriptor()
-            let attempt: DashTrafficAttempt<Int>
-            if let trafficGate {
-                attempt = try trafficGate.performSocketAttempt {
-                    core.systemCalls.perform(.send, descriptor: descriptor) {
-                        data.withUnsafeBytes { buffer in
-                            withUnsafePointer(to: &destination) { pointer in
-                                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                                    Darwin.sendto(
-                                        descriptor,
-                                        buffer.baseAddress,
-                                        buffer.count,
-                                        0,
-                                        socketAddress,
-                                        socklen_t(MemoryLayout<sockaddr_in>.size)
-                                    )
-                                }
-                            }
-                        }
+
+            func attemptSend() -> (sent: Int, errorCode: Int32)? {
+                if let generation = pending.codecGeneration {
+                    return generation.withValidity {
+                        sendDatagram(pending.data, to: &destination, descriptor: descriptor)
                     }
+                }
+                return sendDatagram(pending.data, to: &destination, descriptor: descriptor)
+            }
+
+            let result: (sent: Int, errorCode: Int32)?
+            if let trafficGate {
+                switch try trafficGate.performSocketAttempt(attemptSend) {
+                case .paused:
+                    guard pending.codecGeneration?.isValid != false else { return .obsoleteCodecGeneration }
+                    try await trafficGate.wait()
+                    continue
+                case let .performed(attempt):
+                    result = attempt
                 }
             } else {
-                attempt = .performed(
-                    core.systemCalls.perform(.send, descriptor: descriptor) {
-                        data.withUnsafeBytes { buffer in
-                            withUnsafePointer(to: &destination) { pointer in
-                                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                                    Darwin.sendto(
-                                        descriptor,
-                                        buffer.baseAddress,
-                                        buffer.count,
-                                        0,
-                                        socketAddress,
-                                        socklen_t(MemoryLayout<sockaddr_in>.size)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                )
+                result = attemptSend()
             }
 
-            guard case let .performed(sent) = attempt else {
-                guard let trafficGate else {
-                    preconditionFailure("A socket attempt paused without a traffic gate")
-                }
-                try await trafficGate.wait()
-                continue
-            }
-
-            if sent == data.count {
-                return
+            guard let (sent, errorCode) = result else { return .obsoleteCodecGeneration }
+            if sent == pending.data.count {
+                return .sent
             }
             if sent >= 0 {
                 throw DashTransportError.systemCall(operation: "sendto(partial)", code: EMSGSIZE)
             }
 
-            let errorCode = errno
             switch errorCode {
             case EINTR:
                 continue
@@ -412,6 +398,30 @@ actor UDPDatagramSocket: DashDatagramSending, DashDatagramReceiving {
         }
     }
 
+    private func sendDatagram(
+        _ data: Data,
+        to destination: inout sockaddr_in,
+        descriptor: Int32
+    ) -> (sent: Int, errorCode: Int32) {
+        let sent = core.systemCalls.perform(.send, descriptor: descriptor) {
+            data.withUnsafeBytes { buffer in
+                withUnsafePointer(to: &destination) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                        Darwin.sendto(
+                            descriptor,
+                            buffer.baseAddress,
+                            buffer.count,
+                            0,
+                            socketAddress,
+                            socklen_t(MemoryLayout<sockaddr_in>.size)
+                        )
+                    }
+                }
+            }
+        }
+        return (sent, sent < 0 ? errno : 0)
+    }
+
     private static func hostString(_ address: in_addr) -> String {
         var address = address
         var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
@@ -427,17 +437,18 @@ private struct PendingSend {
     let data: Data
     let host: String
     let port: UInt16
-    let cancellation: DashSendCancellation
+    let codecGeneration: DashCodecGeneration?
+    let cancellation: DashSendCancellation<DashDatagramSendResult>
 }
 
 // Safety: cancellation, completion and the installed child-operation callback are
 // protected by lock. This can become a Mutex-backed value once the deployment target
 // permits it.
-final class DashSendCancellation: @unchecked Sendable {
+final class DashSendCancellation<Success: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var completionFinished = false
-    private var completion: CheckedContinuation<Void, Error>?
+    private var completion: CheckedContinuation<Success, Error>?
     private var cancelOperation: (@Sendable () -> Void)?
 
     var isCancelled: Bool {
@@ -446,7 +457,7 @@ final class DashSendCancellation: @unchecked Sendable {
         return cancelled
     }
 
-    func installCompletion(_ continuation: CheckedContinuation<Void, Error>) {
+    func installCompletion(_ continuation: CheckedContinuation<Success, Error>) {
         lock.lock()
         if cancelled {
             completionFinished = true
@@ -469,23 +480,17 @@ final class DashSendCancellation: @unchecked Sendable {
         }
     }
 
-    func clear() {
-        lock.lock()
-        cancelOperation = nil
-        lock.unlock()
-    }
-
-    func resume() {
-        finish(with: nil)
+    func resume(returning value: Success) {
+        finish(with: .success(value))
     }
 
     func resume(throwing error: any Error) {
-        finish(with: error)
+        finish(with: .failure(error))
     }
 
     func cancel() {
         let operation: (@Sendable () -> Void)?
-        let continuation: CheckedContinuation<Void, Error>?
+        let continuation: CheckedContinuation<Success, Error>?
         lock.lock()
         guard !cancelled else {
             lock.unlock()
@@ -510,22 +515,19 @@ final class DashSendCancellation: @unchecked Sendable {
         continuation?.resume(throwing: CancellationError())
     }
 
-    private func finish(with error: (any Error)?) {
+    private func finish(with result: Result<Success, any Error>) {
         lock.lock()
         guard !completionFinished else {
             lock.unlock()
             return
         }
         completionFinished = true
+        cancelOperation = nil
         let continuation = completion
         completion = nil
         lock.unlock()
 
-        if let error {
-            continuation?.resume(throwing: error)
-        } else {
-            continuation?.resume()
-        }
+        continuation?.resume(with: result)
     }
 }
 

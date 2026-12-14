@@ -133,7 +133,7 @@ final class DashRide {
             phase = .idle
             return
         }
-        renderer.clearSpeed()
+        renderer.end()
         self.renderer = nil
         phase = .stopping
         let starting = startTask

@@ -1,4 +1,6 @@
+import CoreVideo
 import Foundation
+import os
 
 #if DEBUG && os(iOS)
     import CoreMedia
@@ -30,6 +32,7 @@ import Foundation
         case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
         case sample(Sample)
         case failure(stage: String, reason: String, status: Int32?, operation: String?)
+        case codecRecovery(operation: String, status: Int32, outcome: CodecRecoveryOutcome)
         case ended(failed: Bool)
 
         static func diagnosticFailure(stage: String, error: any Error) -> Self {
@@ -84,8 +87,8 @@ import Foundation
             beginWindow(at: now)
         }
 
-        mutating func submitted(_ accepted: Bool, now: Duration) {
-            if !accepted { submissionDrops += 1 }
+        mutating func submitted(_ reserved: Bool, now: Duration) {
+            if !reserved { submissionDrops += 1 }
             // Keep drop-only windows visible even when the encoder produces no output.
             if accessUnits == 0, let windowStart, now - windowStart >= .seconds(1) { flush() }
         }
@@ -102,7 +105,7 @@ import Foundation
                 if let fact = Self.format(frame.configuration) { emit(fact) }
             }
             if let previousEncoderID, frame.id > previousEncoderID {
-                // Ordered encoder output reserves an ID per successful submission, including VT drops.
+                // Reserved IDs missing from ordered output count here, not as submission drops.
                 encoderDrops += Int(clamping: frame.id - previousEncoderID - 1)
             }
             previousEncoderID = frame.id
@@ -212,7 +215,9 @@ actor DashVideoPipeline {
         var lastPresentationTime: Duration?
         var motion = DashVideoMotion()
         var configuration: Data?
+        var codecGeneration: DashCodecGeneration?
         var needsKeyFrame = true
+        let recoveryLifetime: OSAllocatedUnfairLock<Bool>?
         #if DEBUG && os(iOS)
             var acceptance: AcceptanceVideoDiagnostics?
         #endif
@@ -222,6 +227,7 @@ actor DashVideoPipeline {
     private let timing: DashTiming
     private let encoderFactory: DashVideoEncoderFactory
     private let stateChanged: @Sendable (DashVideoState) async -> Void
+    private let sessionLifetime = OSAllocatedUnfairLock(initialState: true)
     private(set) var state: DashVideoState = .stopped
     private var run: Run?
     private var epoch: UInt64 = 0
@@ -283,23 +289,34 @@ actor DashVideoPipeline {
         }
         epoch &+= 1
         let id = UUID()
+        let recoveryLifetime = source.codecRecoveryAllowed.map { _ in OSAllocatedUnfairLock(initialState: true) }
+        let recoveryAllowed: (@Sendable () -> Bool)?
+        if let recoveryLifetime, let rideActive = source.codecRecoveryAllowed {
+            recoveryAllowed = { [sessionLifetime] in
+                sessionLifetime.withLock { $0 } && recoveryLifetime.withLock { $0 } && rideActive()
+            }
+        } else {
+            recoveryAllowed = nil
+        }
+        let draw: @Sendable (CVPixelBuffer, Duration) throws -> Bool
         #if DEBUG && os(iOS)
-            let frameSource: DashFrameSource
             if let acceptanceDiagnostics {
                 let sink = acceptanceDiagnostics.sink
-                frameSource = DashFrameSource(id: source.id, speed: source.speed) { buffer, pts in
+                draw = { buffer, pts in
                     let drawn = try source.draw(buffer, pts)
                     if drawn { sink(id, .backgroundSample(.renderedFrame)) }
                     return drawn
                 }
             } else {
-                frameSource = source
+                draw = source.draw
             }
         #else
-            let frameSource = source
+            draw = source.draw
         #endif
+        let frameSource = DashFrameSource(
+            id: source.id, speed: source.speed, codecRecoveryAllowed: recoveryAllowed, draw: draw)
         let encoder = encoderFactory()
-        run = Run(id: id, source: frameSource, encoder: encoder, epoch: epoch)
+        run = Run(id: id, source: frameSource, encoder: encoder, epoch: epoch, recoveryLifetime: recoveryLifetime)
         #if DEBUG && os(iOS)
             if let acceptanceDiagnostics {
                 acceptanceDiagnostics.bind(id)
@@ -376,6 +393,9 @@ actor DashVideoPipeline {
         guard run?.id == id else { throw CancellationError() }
     }
 
+    /// Closing a K1G owner is irreversible, even before its actor cleanup runs.
+    nonisolated func invalidateSession() { sessionLifetime.withLock { $0 = false } }
+
     func stop() async {
         stopRevision &+= 1
         if run != nil { beginTeardown(failure: nil) }
@@ -405,10 +425,6 @@ actor DashVideoPipeline {
         producer = Task { await self.produce(id: id, revision: revision) }
     }
 
-    private func isCurrent(id: UUID, epoch: UInt64) -> Bool {
-        run?.id == id && run?.epoch == epoch && state == .running && !Task.isCancelled
-    }
-
     private func produce(id: UUID, revision: UInt64) async {
         var deadline = timing.now()
         do {
@@ -434,14 +450,14 @@ actor DashVideoPipeline {
                     current.acceptance?.request(profile, pts: presentationTime, now: now)
                 #endif
                 run = current
-                let submitted = try await current.encoder.submit(
+                let reserved = try await current.encoder.submit(
                     source: current.source, presentationTime: presentationTime,
                     profile: profile, epoch: current.epoch)
                 guard run?.id == id, schedulerRevision == revision else { return }
                 #if DEBUG && os(iOS)
-                    if run?.acceptance != nil { run?.acceptance?.submitted(submitted, now: timing.now()) }
+                    if run?.acceptance != nil { run?.acceptance?.submitted(reserved, now: timing.now()) }
                 #else
-                    _ = submitted
+                    _ = reserved
                 #endif
                 let next = now + profile.interval
                 let finished = timing.now()
@@ -449,7 +465,7 @@ actor DashVideoPipeline {
                 deadline = next > finished ? next : finished + profile.interval
             }
         } catch {
-            guard run?.id == id, schedulerRevision == revision, !Task.isCancelled else { return }
+            guard ownsLiveRun(id), schedulerRevision == revision else { return }
             #if DEBUG && os(iOS)
                 run?.acceptance?.emit(.diagnosticFailure(stage: "produce", error: error))
             #endif
@@ -468,13 +484,13 @@ actor DashVideoPipeline {
                 }
                 await encoder.acknowledge(frame.id)
             }
-            guard run?.id == id, !Task.isCancelled else { return }
+            guard ownsLiveRun(id) else { return }
             #if DEBUG && os(iOS)
                 run?.acceptance?.emit(.failure(stage: "consume", reason: "outputEnded", status: nil, operation: nil))
             #endif
             beginTeardown(failure: DashVideoError.invalidOutput("Поток энкодера завершён").localizedDescription)
         } catch {
-            guard run?.id == id, !Task.isCancelled else { return }
+            guard ownsLiveRun(id) else { return }
             #if DEBUG && os(iOS)
                 run?.acceptance?.emit(.diagnosticFailure(stage: "consume", error: error))
             #endif
@@ -483,7 +499,12 @@ actor DashVideoPipeline {
     }
 
     private func deliver(_ frame: DashEncodedFrame, id: UUID) async throws {
-        guard isCurrent(id: id, epoch: frame.epoch) else { return }
+        guard canDeliver(frame, id: id) else { return }
+        if run?.codecGeneration !== frame.codecGeneration {
+            run?.codecGeneration = frame.codecGeneration
+            run?.configuration = nil
+            run?.needsKeyFrame = true
+        }
         let needsKeyFrame = run?.needsKeyFrame == true && !frame.accessUnit.isKeyFrame
         #if DEBUG && os(iOS)
             if run?.acceptance != nil {
@@ -497,12 +518,15 @@ actor DashVideoPipeline {
         if needsKeyFrame { return }
         if run?.configuration != frame.configuration {
             let configured = await destination.configure(frame.configuration)
-            guard isCurrent(id: id, epoch: frame.epoch) else { return }
+            guard canDeliver(frame, id: id) else { return }
             guard configured else { throw DashVideoError.destinationUnavailable }
             run?.configuration = frame.configuration
         }
-        let result = await destination.enqueue(frame.accessUnit)
-        guard isCurrent(id: id, epoch: frame.epoch) else { return }
+        let accessUnit = EncodedAccessUnit(
+            annexB: frame.accessUnit.annexB, presentationTime: frame.accessUnit.presentationTime,
+            isKeyFrame: frame.accessUnit.isKeyFrame, codecGeneration: frame.codecGeneration)
+        let result = await destination.enqueue(accessUnit)
+        guard canDeliver(frame, id: id) else { return }
         switch result {
         case .accepted: run?.needsKeyFrame = false
         case .queueFull:
@@ -514,14 +538,24 @@ actor DashVideoPipeline {
         }
     }
 
+    private func canDeliver(_ frame: DashEncodedFrame, id: UUID) -> Bool {
+        run?.epoch == frame.epoch && state == .running && ownsLiveRun(id) && frame.codecGeneration?.isValid != false
+    }
+
+    private func ownsLiveRun(_ id: UUID) -> Bool {
+        run?.id == id && !Task.isCancelled && sessionLifetime.withLock { $0 }
+            && run?.source.codecRecoveryAllowed?() != false
+    }
+
     /// Invalidate synchronously, then finish from an independent cleanup task. A failing
     /// producer/consumer must return rather than await the cleanup that joins that task.
     private func beginTeardown(failure: String?) {
         #if DEBUG && os(iOS)
-            (run?.encoder as? DashVideoEncoder)?.setAcceptanceSink(nil)
             run?.acceptance?.flush()
         #endif
         guard let current = run else { return }
+        current.recoveryLifetime?.withLock { $0 = false }
+        current.codecGeneration?.invalidate()
         run = nil
         epoch &+= 1
         schedulerRevision &+= 1
@@ -545,6 +579,7 @@ actor DashVideoPipeline {
             await consuming?.value
             if preparing != nil { await self.destination.stop() }
             #if DEBUG && os(iOS)
+                (current.encoder as? DashVideoEncoder)?.setAcceptanceSink(nil)
                 current.acceptance?.emit(.ended(failed: failure != nil))
             #endif
             await self.finishedTeardown(failure: failure)

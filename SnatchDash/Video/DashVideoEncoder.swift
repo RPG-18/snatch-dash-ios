@@ -15,10 +15,13 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
             UnsafeMutablePointer<VTEncodeInfoFlags>, @escaping VTCompressionOutputHandler
         ) -> OSStatus
 
+    typealias PrepareFrames = @Sendable (VTCompressionSession) -> OSStatus
+
     let output: AsyncThrowingStream<DashEncodedFrame, any Error>
     private let continuation: AsyncThrowingStream<DashEncodedFrame, any Error>.Continuation
     private let queue = DispatchQueue(label: "snatch-dash.video-encoder", qos: .userInitiated)
     private let encodeFrame: EncodeFrame
+    private let prepareFrames: PrepareFrames
     #if DEBUG && os(iOS)
         private let softwareOnly: Bool
         private typealias AcceptanceSink = @Sendable (AcceptanceVideoFact) -> Void
@@ -37,6 +40,12 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     private var deliveryOrder: [UInt64] = []
     private var hasOutput = false
     private var lastPresentationTime: CMTime?
+    private var codecGeneration = DashCodecGeneration()
+    private var recovery = Recovery.available
+
+    private enum Recovery {
+        case available, attempted, cancelled
+    }
 
     private enum Completion {
         case frame(AVCOutput.Frame)
@@ -56,6 +65,8 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         )
     }
 
+    private static let nativePrepare: PrepareFrames = { VTCompressionSessionPrepareToEncodeFrames($0) }
+
     convenience init() {
         self.init(encode: Self.nativeEncode)
     }
@@ -66,7 +77,10 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         }
     #endif
 
-    private init(encode: @escaping EncodeFrame, softwareOnly: Bool = false) {
+    private init(
+        encode: @escaping EncodeFrame, prepareFrames: @escaping PrepareFrames = DashVideoEncoder.nativePrepare,
+        softwareOnly: Bool = false
+    ) {
         #if DEBUG && os(iOS)
             self.softwareOnly = softwareOnly
         #endif
@@ -76,13 +90,14 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         output = stream.stream
         continuation = stream.continuation
         encodeFrame = encode
+        self.prepareFrames = prepareFrames
     }
 
     #if DEBUG
-        /// Tests replace only the uncertain synchronous/asynchronous VT submission boundary.
-        /// Session creation, properties, drawing, buffers, ordering and teardown remain production.
-        convenience init(encodeFrame: @escaping EncodeFrame) {
-            self.init(encode: encodeFrame)
+        /// Tests can inject VT submission and preparation results without replacing session
+        /// creation, property setup, drawing, buffers, ordering or teardown.
+        convenience init(encodeFrame: @escaping EncodeFrame, prepareFrames: PrepareFrames? = nil) {
+            self.init(encode: encodeFrame, prepareFrames: prepareFrames ?? Self.nativePrepare)
         }
     #endif
 
@@ -98,6 +113,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         try await perform { cancellation in
             try cancellation.check()
             guard !self.closed else { throw CancellationError() }
+            guard self.recovery != .cancelled else { throw CancellationError() }
             guard self.session == nil else { return }
             do {
                 try self.prepareOnQueue()
@@ -109,12 +125,14 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         }
     }
 
+    /// A returned `true` means an ID was reserved, even if the codec discarded the frame.
     func submit(
         source: DashFrameSource, presentationTime: Duration, profile: DashVideoProfile, epoch: UInt64
     ) async throws -> Bool {
         try await perform { [self] cancellation in
             try cancellation.check()
             guard !self.closed else { throw CancellationError() }
+            guard self.recovery != .cancelled else { return false }
             guard let session = self.session, let pool = self.pool else {
                 throw DashVideoError.invalidOutput("encoder is not prepared")
             }
@@ -147,17 +165,20 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                 self.deliveryOrder.append(id)
                 let properties: CFDictionary? =
                     self.hasOutput ? nil : [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+                let recoveryAllowed = source.codecRecoveryAllowed
                 var flags: VTEncodeInfoFlags = []
                 let encodeStatus = self.encodeFrame(session, buffer, timestamp, properties, &flags) {
                     [weak self] status, flags, sample in
                     guard let self else { return }
-                    // The immutable sample is retained here before the borrowed callback argument
-                    // expires. At most two reserved slots can enqueue these callback envelopes.
+                    // Retain the immutable sample before the borrowed callback argument expires.
                     let result = CallbackResult(status: status, flags: flags, sample: sample)
-                    self.queue.async { self.complete(id: id, result: result) }
+                    self.queue.async { self.complete(id: id, result: result, recoveryAllowed: recoveryAllowed) }
+                }
+                self.lastPresentationTime = timestamp
+                if try self.recoverIfNeeded(encodeStatus, operation: "encode frame", allowed: recoveryAllowed) {
+                    return true
                 }
                 try Self.requireSuccess(encodeStatus, "encode frame")
-                self.lastPresentationTime = timestamp
                 if flags.contains(.frameDropped) {
                     self.finish(id: id, completion: .dropped)
                 }
@@ -234,7 +255,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         try setProperty(kVTCompressionPropertyKey_ExpectedFrameRate, value: 4 as CFNumber)
         try setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 8 as CFNumber)
         try setProperty(kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
-        try Self.requireSuccess(VTCompressionSessionPrepareToEncodeFrames(created), "prepare session")
+        try Self.requireSuccess(prepareFrames(created), "prepare session")
         #if DEBUG && os(iOS)
             if observesSelection || softwareOnly {
                 let hardware = Self.hardwareAcceleration(of: created)
@@ -244,6 +265,8 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                 }
             }
         #endif
+        // The independent BGRA pool and its allocation bound survive a codec-only replacement.
+        guard pool == nil else { return }
         var createdPool: CVPixelBufferPool?
         try Self.requireSuccess(
             CVPixelBufferPoolCreate(
@@ -288,9 +311,12 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         return CMTime(value: value, timescale: 1_000_000_000)
     }
 
-    private func complete(id: UInt64, result: CallbackResult) {
+    private func complete(id: UInt64, result: CallbackResult, recoveryAllowed: (@Sendable () -> Bool)?) {
         guard !closed, let slot = slots[id], slot.completion == nil, !slot.delivered else { return }
         do {
+            if try recoverIfNeeded(result.status, operation: "compression callback", allowed: recoveryAllowed) {
+                return
+            }
             try Self.requireSuccess(result.status, "compression callback")
             if result.flags.contains(.frameDropped) {
                 finish(id: id, completion: .dropped)
@@ -308,6 +334,58 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         }
     }
 
+    /// Resolves both VT error paths on the codec queue; any callbacks queued by invalidation
+    /// carry IDs that have already lost their undelivered slots.
+    private func recoverIfNeeded(_ status: OSStatus, operation: String, allowed: (@Sendable () -> Bool)?) throws -> Bool
+    {
+        guard status == kVTInvalidSessionErr, hasOutput, recovery == .available, let allowed, allowed() else {
+            return false
+        }
+        recovery = .attempted
+        codecGeneration.invalidate()
+        for id in deliveryOrder { slots.removeValue(forKey: id) }
+        deliveryOrder.removeAll()
+        hasOutput = false
+        recordRecovery(operation, status, .started)
+        invalidateSession()
+
+        guard allowed() else {
+            cancelRecovery(operation, status)
+            return true
+        }
+        do {
+            try prepareOnQueue()
+        } catch {
+            guard allowed() else {
+                cancelRecovery(operation, status)
+                return true
+            }
+            recordRecovery(operation, status, .failed)
+            throw error
+        }
+        guard allowed() else {
+            cancelRecovery(operation, status)
+            return true
+        }
+        codecGeneration = DashCodecGeneration()
+        recordRecovery(operation, status, .succeeded)
+        return true
+    }
+
+    private func cancelRecovery(_ operation: String, _ status: OSStatus) {
+        invalidateSession()
+        recovery = .cancelled
+        // The owner superseded this stream; leave it open until its normal close so
+        // ending the stream now does not surface as a terminal producer failure.
+        recordRecovery(operation, status, .cancelled)
+    }
+
+    private func recordRecovery(_ operation: String, _ status: OSStatus, _ outcome: CodecRecoveryOutcome) {
+        #if DEBUG && os(iOS)
+            acceptanceSink.withLock { $0?(.codecRecovery(operation: operation, status: status, outcome: outcome)) }
+        #endif
+    }
+
     private func finish(id: UInt64, completion: Completion) {
         guard slots[id]?.completion == nil, slots[id]?.delivered == false else { return }
         slots[id]?.completion = completion
@@ -321,16 +399,16 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                     shutdown(throwing: DashVideoError.invalidOutput("first encoded frame is not IDR"))
                     return
                 }
-                hasOutput = true
                 slots[first]?.delivered = true
                 // The stream already owns the immutable frame; do not retain a second copy in the slot.
                 slots[first]?.completion = nil
                 let result = continuation.yield(
                     DashEncodedFrame(
-                        id: first, epoch: slot.epoch, configuration: frame.configuration, accessUnit: frame.accessUnit)
+                        id: first, epoch: slot.epoch, configuration: frame.configuration,
+                        accessUnit: frame.accessUnit, codecGeneration: codecGeneration)
                 )
                 switch result {
-                case .enqueued: break
+                case .enqueued: hasOutput = true
                 case .dropped:
                     shutdown(throwing: DashVideoError.invalidOutput("encoded output bridge overflow"))
                     return
@@ -345,13 +423,18 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         }
     }
 
-    private func shutdown(throwing error: (any Error)?) {
-        guard !closed else { return }
-        closed = true
+    private func invalidateSession() {
         // Output handlers own captured IDs, not unretained frame/session refcons. Invalidate may
         // call them synchronously; they only enqueue retained envelopes and never wait on queue.
         if let session { VTCompressionSessionInvalidate(session) }
         session = nil
+    }
+
+    private func shutdown(throwing error: (any Error)?) {
+        guard !closed else { return }
+        closed = true
+        codecGeneration.invalidate()
+        invalidateSession()
         pool = nil
         slots.removeAll()
         deliveryOrder.removeAll()

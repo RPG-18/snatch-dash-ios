@@ -191,8 +191,8 @@ actor K1GSession: DashSessionService {
         rtpFactory: @escaping K1GRTPFactory = { link, peer in
             let socket = try await UDPDatagramSocket.open(interfaceIndex: link.interfaceIndex)
             return RTPStream(
-                send: { data in
-                    try await socket.send(data, host: peer, port: 5000)
+                send: { data, generation in
+                    try await socket.send(data, host: peer, port: 5000, codecGeneration: generation)
                 },
                 closeTransport: {
                     await socket.close()

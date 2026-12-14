@@ -4,33 +4,29 @@ struct RTPPacketizer: Sendable {
     static let maximumPayloadSize = 1_380
     static let payloadType: UInt8 = 96
 
-    private(set) var sequenceNumber: UInt16
     let timestampBase: UInt32
     let ssrc: UInt32
 
-    init(
-        sequenceNumber: UInt16 = .random(in: .min ... .max),
-        timestampBase: UInt32 = .random(in: .min ... .max),
-        ssrc: UInt32 = .random(in: .min ... .max)
-    ) {
-        self.sequenceNumber = sequenceNumber
-        self.timestampBase = timestampBase
-        self.ssrc = ssrc
-    }
-
-    mutating func packets(for nals: [ProcessedNAL], presentationTime: Duration) -> [Data] {
+    func packets(for nals: [ProcessedNAL], presentationTime: Duration, startingAt firstSequence: UInt16) -> [Data] {
         let timestamp = timestamp(for: presentationTime)
+        var sequenceNumber = firstSequence
         var packets: [Data] = []
         packets.reserveCapacity(nals.count)
 
         for nal in nals where !nal.data.isEmpty {
             if nal.data.count <= Self.maximumPayloadSize {
-                packets.append(makeSingleNALPacket(nal.data, marker: nal.endOfAccessUnit, timestamp: timestamp))
+                packets.append(
+                    makeSingleNALPacket(
+                        nal.data, marker: nal.endOfAccessUnit, timestamp: timestamp, sequenceNumber: sequenceNumber
+                    )
+                )
+                sequenceNumber &+= 1
             } else {
                 appendFUA(
                     nal.data,
                     endOfAccessUnit: nal.endOfAccessUnit,
                     timestamp: timestamp,
+                    sequenceNumber: &sequenceNumber,
                     to: &packets
                 )
             }
@@ -47,10 +43,11 @@ struct RTPPacketizer: Sendable {
         return timestampBase &+ (milliseconds &* 90)
     }
 
-    private mutating func appendFUA(
+    private func appendFUA(
         _ nal: Data,
         endOfAccessUnit: Bool,
         timestamp: UInt32,
+        sequenceNumber: inout UInt16,
         to packets: inout [Data]
     ) {
         guard let firstByte = nal.first else { return }
@@ -68,7 +65,8 @@ struct RTPPacketizer: Sendable {
                 | (isLast ? 0x40 : 0)
                 | nalType
             let payloadSize = 2 + chunkLength
-            let packetSequence = takeSequenceNumber()
+            let packetSequence = sequenceNumber
+            sequenceNumber &+= 1
             var packet = Data(count: 12 + payloadSize)
 
             packet.withUnsafeMutableBytes { packetBuffer in
@@ -95,12 +93,12 @@ struct RTPPacketizer: Sendable {
         }
     }
 
-    private mutating func makeSingleNALPacket(
+    private func makeSingleNALPacket(
         _ nal: Data,
         marker: Bool,
-        timestamp: UInt32
+        timestamp: UInt32,
+        sequenceNumber: UInt16
     ) -> Data {
-        let packetSequence = takeSequenceNumber()
         var packet = Data(count: 12 + nal.count)
         packet.withUnsafeMutableBytes { packetBuffer in
             let destination = packetBuffer.bindMemory(to: UInt8.self)
@@ -109,7 +107,7 @@ struct RTPPacketizer: Sendable {
                 to: destination,
                 marker: marker,
                 timestamp: timestamp,
-                sequenceNumber: packetSequence
+                sequenceNumber: sequenceNumber
             )
             nal.withUnsafeBytes { nalBuffer in
                 guard let source = nalBuffer.baseAddress else { return }
@@ -118,11 +116,6 @@ struct RTPPacketizer: Sendable {
             }
         }
         return packet
-    }
-
-    private mutating func takeSequenceNumber() -> UInt16 {
-        defer { sequenceNumber &+= 1 }
-        return sequenceNumber
     }
 
     private func writeHeader(

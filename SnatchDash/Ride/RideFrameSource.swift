@@ -14,6 +14,7 @@ final class RideFrameSource: Sendable {
     private struct State: Sendable {
         var latestTimestamp: Date?
         var sample: Sample?
+        var ended = false
         #if DEBUG
             var streamLabel: String?
             var frame = 0
@@ -31,7 +32,9 @@ final class RideFrameSource: Sendable {
     }
 
     var source: DashFrameSource {
-        DashFrameSource(id: id, speed: { self.currentSpeed() }, draw: draw)
+        DashFrameSource(
+            id: id, speed: { self.currentSpeed() },
+            codecRecoveryAllowed: { self.state.withLock { !$0.ended } }, draw: draw)
     }
 
     func update(speed: Double, timestamp: Date, reducedAccuracy: Bool) -> Bool {
@@ -50,6 +53,13 @@ final class RideFrameSource: Sendable {
     }
 
     func clearSpeed() { state.withLock { $0.sample = nil } }
+
+    func end() {
+        state.withLock {
+            $0.ended = true
+            $0.sample = nil
+        }
+    }
 
     #if DEBUG
         func bind(streamID: UUID) {
@@ -77,6 +87,7 @@ final class RideFrameSource: Sendable {
             #endif
             return $0
         }
+        guard !snapshot.ended else { return false }
         let speed: String
         if let sample = snapshot.sample, sample.expires >= now {
             let kmh = sample.speed * 3.6

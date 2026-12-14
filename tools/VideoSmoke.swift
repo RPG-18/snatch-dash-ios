@@ -258,7 +258,12 @@ struct VideoSmoke {
             let gate = DashTrafficGate()
             let session = K1GSession(ssid: link.ssid, transport: control, link: link, rtpFactory: { _, host in
                 let socket = try await UDPDatagramSocket.open(interfaceIndex: index, trafficGate: gate)
-                return RTPStream(send: { try await socket.send($0, host: host, port: videoRX.localPort) }, closeTransport: { await socket.close() })
+                return RTPStream(
+                    send: { data, generation in
+                        try await socket.send(data, host: host, port: videoRX.localPort, codecGeneration: generation)
+                    },
+                    closeTransport: { await socket.close() }
+                )
             })
             let handle = DashSessionHandle(run: { try await session.run() }, close: { await session.close(farewell: $0) }, events: {
                 let events = await session.events()

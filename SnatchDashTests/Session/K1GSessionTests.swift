@@ -57,7 +57,7 @@ private actor SessionRTPFactoryGate {
             sequenceNumber: 1,
             timestampBase: 2,
             ssrc: 3,
-            send: { _ in },
+            send: { _, _ in .sent },
             closeTransport: {
                 await self.recordClose()
             }
@@ -1255,7 +1255,7 @@ struct K1GSessionTests {
                 sequenceNumber: 1,
                 timestampBase: 2,
                 ssrc: 3,
-                send: { _ in throw SessionRTPProbeError.failed },
+                send: { _, _ in throw SessionRTPProbeError.failed },
                 closeTransport: {}
             )
         }
@@ -1304,7 +1304,7 @@ struct K1GSessionTests {
                 sequenceNumber: 1,
                 timestampBase: 2,
                 ssrc: 3,
-                send: { _ in throw SessionRTPProbeError.failed },
+                send: { _, _ in throw SessionRTPProbeError.failed },
                 closeTransport: {
                     await closeGate.close()
                 }

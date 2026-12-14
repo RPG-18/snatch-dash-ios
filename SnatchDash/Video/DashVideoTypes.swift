@@ -1,5 +1,24 @@
 import CoreVideo
 import Foundation
+import os
+
+enum CodecRecoveryOutcome: String, Sendable {
+    case started, succeeded, failed, cancelled
+}
+
+/// Frames already handed to another executor may outlive their VT session.
+final class DashCodecGeneration: Sendable {
+    private let valid = OSAllocatedUnfairLock(initialState: true)
+
+    var isValid: Bool { valid.withLock { $0 } }
+
+    /// Runs on the caller's executor without suspension; the syscall body must not block.
+    func withValidity<Result>(_ body: () -> Result) -> Result? {
+        valid.withLockUnchecked { $0 ? body() : nil }
+    }
+
+    func invalidate() { valid.withLock { $0 = false } }
+}
 
 /// Drawing is synchronous on the encoder's serial queue, never on MainActor.
 /// The buffer is borrowed only for this call: finish all writes before returning,
@@ -7,15 +26,18 @@ import Foundation
 struct DashFrameSource: Sendable {
     let id: UUID
     let speed: @Sendable () -> Double
+    let codecRecoveryAllowed: (@Sendable () -> Bool)?
     let draw: @Sendable (CVPixelBuffer, Duration) throws -> Bool
 
     init(
         id: UUID = UUID(),
         speed: @escaping @Sendable () -> Double = { 0 },
+        codecRecoveryAllowed: (@Sendable () -> Bool)? = nil,
         draw: @escaping @Sendable (CVPixelBuffer, Duration) throws -> Bool
     ) {
         self.id = id
         self.speed = speed
+        self.codecRecoveryAllowed = codecRecoveryAllowed
         self.draw = draw
     }
 }
@@ -33,6 +55,18 @@ struct DashEncodedFrame: Sendable {
     let epoch: UInt64
     let configuration: Data
     let accessUnit: EncodedAccessUnit
+    let codecGeneration: DashCodecGeneration?
+
+    init(
+        id: UInt64, epoch: UInt64, configuration: Data, accessUnit: EncodedAccessUnit,
+        codecGeneration: DashCodecGeneration? = nil
+    ) {
+        self.id = id
+        self.epoch = epoch
+        self.configuration = configuration
+        self.accessUnit = accessUnit
+        self.codecGeneration = codecGeneration
+    }
 }
 
 /// One instance belongs to one pipeline run. A slot remains occupied until acknowledge,

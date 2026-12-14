@@ -3,6 +3,8 @@ import CoreVideo
 import Foundation
 import Observation
 import Testing
+import VideoToolbox
+import os
 
 @testable import SnatchDash
 
@@ -100,6 +102,95 @@ struct DashConnectionVideoTests {
     }
 
     #if DEBUG
+        @MainActor @Test(arguments: CodecInterruption.allCases)
+        func rideCodecRecoveryStaysInItsOwner(_ interruption: CodecInterruption) async throws {
+            let probe = CodecRecoveryProbe()
+            defer { probe.release.signal() }
+            try await withRide(encoderFactory: { probe.makeEncoder() }) { test in
+                var receipts = test.harness.receipts.makeAsyncIterator()
+                var sleeps = test.clock.sleeps.makeAsyncIterator()
+                var rebuilding = probe.rebuilding.makeAsyncIterator()
+                var outcomes = probe.outcomes.makeAsyncIterator()
+                var stops = test.harness.stops.makeAsyncIterator()
+                try await test.startRide()
+                let first = try #require(await receipts.next())
+                var monitorArmed = false
+                var producerArmed = false
+                while !monitorArmed || !producerArmed {
+                    let delay = try #require(await sleeps.next())
+                    if delay == .seconds(1) { monitorArmed = true }
+                    if delay == .milliseconds(500) { producerArmed = true }
+                }
+                test.clock.advance(.milliseconds(500))
+                try #require(await rebuilding.next() != nil)
+                try #require(await outcomes.next() == .started)
+
+                switch interruption {
+                case .none:
+                    probe.release.signal()
+                    try #require(await outcomes.next() == .succeeded)
+                    try await test.waitForSleep(.milliseconds(500), from: &sleeps)
+                    test.clock.advance(.milliseconds(500))
+                    let recovered = try #require(await receipts.next())
+                    #expect(recovered.owner == first.owner)
+                    #expect(recovered.frame.presentationTime > first.frame.presentationTime)
+                    #expect(recovered.frame.isKeyFrame)
+                    #expect(await test.harness.projectionStarts == 1)
+                case .stop:
+                    test.ride.stop()
+                    try #require(await stops.next() != nil)
+                    probe.release.signal()
+                    try #require(await outcomes.next() == .cancelled)
+                    await test.ride.waitUntilStopped()
+                    try await test.expectControlWithoutVideo(expectedStarts: 1)
+                    #expect(await test.harness.received.count == 1)
+                    #expect(test.location.stops == 1)
+                case .linkLoss:
+                    await test.harness.loseSession()
+                    _ = try await test.snapshot { $0.phase == .recovering }
+                    probe.release.signal()
+                    try #require(await outcomes.next() == .cancelled)
+                    test.clock.advance(.milliseconds(500))
+                    try await test.waitForSleep(.milliseconds(1500), from: &sleeps)
+                    test.clock.advance(.milliseconds(1500))
+                    let recovered = try #require(await receipts.next())
+                    #expect(recovered.owner != first.owner)
+                    #expect(recovered.frame.isKeyFrame)
+                    #expect(recovered.frame.presentationTime == .zero)
+                    #expect(await test.harness.projectionStarts == 2)
+                    #expect(test.location.starts == 1 && test.location.stops == 0)
+                }
+            }
+        }
+
+        @Test func anInvalidSessionOutsideARideDoesNotPrepareAReplacement() async throws {
+            let probe = CodecRecoveryProbe()
+            defer { probe.release.signal() }
+            let harness = VideoConnectionHarness()
+            let clock = ConnectionTestClock()
+            let connection = DashConnection(
+                services: harness.services, timing: clock.timing,
+                encoderFactory: {
+                    probe.makeEncoder()
+                })
+            var frames = harness.frames.makeAsyncIterator()
+            var sleeps = clock.sleeps.makeAsyncIterator()
+            await connection.connect(ssid: "video-test", password: "")
+            _ = try #require(await wait(connection) { $0.phase == .ready })
+            try await connection.startProjection(source: source())
+            try #require(await frames.next() != nil)
+            while let delay = await sleeps.next(), delay != .milliseconds(500) {}
+            clock.advance(.milliseconds(500))
+            _ = try #require(
+                await wait(connection) {
+                    if case .failed = $0.videoState { return true }
+                    return false
+                })
+            #expect(probe.preparations == 1)
+            #expect(await harness.projectionStarts == 1)
+            await connection.disconnect()
+        }
+
         @Test func modeChangeJoinsHeldFixtureBeforeStartingLiveAndStopKeepsControl() async throws {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -675,6 +766,67 @@ struct DashConnectionVideoTests {
         return nil
     }
 }
+
+#if DEBUG
+    enum CodecInterruption: CaseIterable, Sendable {
+        case none, stop, linkLoss
+    }
+
+    private final class CodecRecoveryProbe: Sendable {
+        let rebuilding: AsyncStream<Void>
+        let outcomes: AsyncStream<CodecRecoveryOutcome>
+        let release = DispatchSemaphore(value: 0)
+        private let rebuildingStarted: AsyncStream<Void>.Continuation
+        private let outcomeRecorded: AsyncStream<CodecRecoveryOutcome>.Continuation
+        private let counters = OSAllocatedUnfairLock(initialState: (encoders: 0, submissions: 0, preparations: 0))
+
+        init() {
+            (rebuilding, rebuildingStarted) = AsyncStream.makeStream()
+            (outcomes, outcomeRecorded) = AsyncStream.makeStream()
+        }
+
+        var preparations: Int { counters.withLock { $0.preparations } }
+
+        func makeEncoder() -> DashVideoEncoder {
+            let first = counters.withLock {
+                $0.encoders += 1
+                return $0.encoders == 1
+            }
+            guard first else { return DashVideoEncoder() }
+            let encoder = DashVideoEncoder(
+                encodeFrame: { [self] session, buffer, pts, properties, flags, callback in
+                    let count = counters.withLock {
+                        $0.submissions += 1
+                        return $0.submissions
+                    }
+                    if count == 2 { return kVTInvalidSessionErr }
+                    return VTCompressionSessionEncodeFrame(
+                        session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                        frameProperties: properties, infoFlagsOut: flags, outputHandler: callback)
+                },
+                prepareFrames: { [self] session in
+                    let count = counters.withLock {
+                        $0.preparations += 1
+                        return $0.preparations
+                    }
+                    if count == 2 {
+                        rebuildingStarted.yield(())
+                        // VT preparation is synchronous on the encoder's dedicated queue.
+                        if release.wait(timeout: .now() + .seconds(10)) == .timedOut {
+                            return kVTParameterErr
+                        }
+                    }
+                    return VTCompressionSessionPrepareToEncodeFrames(session)
+                })
+            encoder.setAcceptanceSink { [outcomeRecorded] fact in
+                if case .codecRecovery(_, _, let outcome) = fact {
+                    outcomeRecorded.yield(outcome)
+                }
+            }
+            return encoder
+        }
+    }
+#endif
 
 enum RideInterruption: CaseIterable, Sendable {
     case revoked, onceExpired, providerDenied, locationFailure, producerFailure, disconnect

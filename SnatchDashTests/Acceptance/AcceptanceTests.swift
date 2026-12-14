@@ -418,6 +418,84 @@
             }
         }
 
+        @Test func codecRecoveryExportCorrelatesWithOneBackgroundWindowWithoutTerminalFailure() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Int64(100))
+            try await withRun(nowMs: { clock.withLock { $0 } }) { journal, recorder in
+                let attempt = recorder.begin(.lockLive)
+                let session = UUID()
+                let stream = UUID()
+                recorder.record(.rideRequested, source: .operator)
+                recorder.record(.rideLocationStarted)
+                recorder.video(.started, session: session, stream: stream)
+                recorder.record(.locking, source: .operator)
+                recorder.record(.background)
+                clock.withLock { $0 = 200 }
+                recorder.record(.foreground)
+
+                recorder.record(.locking, source: .operator)
+                clock.withLock { $0 = 300 }
+                recorder.record(.background)
+                let secrets = ["51.507351,-0.127758", "192.0.2.42", "private-password"]
+                recorder.wire(.sessionFailure(.transport(secrets.joined(separator: " "))), session: UUID())
+                recorder.video(
+                    .codecRecovery(operation: "compression callback", status: -12903, outcome: .started),
+                    session: session, stream: stream)
+                recorder.video(
+                    .codecRecovery(operation: "compression callback", status: -12903, outcome: .succeeded),
+                    session: session, stream: stream)
+                clock.withLock { $0 = 500 }
+                recorder.record(.foreground)
+
+                let files = try await journal.export(runID: recorder.runID, report: AcceptanceReport.render)
+                let eventsFile = try #require(files.first { $0.lastPathComponent == "events.jsonl" })
+                defer { try? FileManager.default.removeItem(at: eventsFile.deletingLastPathComponent()) }
+                let reportFile = try #require(files.first { $0.lastPathComponent == "report.md" })
+                let jsonl = try String(contentsOf: eventsFile, encoding: .utf8)
+                let report = try String(contentsOf: reportFile, encoding: .utf8)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .custom {
+                    try Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+                        .parse($0.singleValueContainer().decode(String.self))
+                }
+                let rows = try jsonl.split(separator: "\n").map {
+                    try decoder.decode(AcceptanceEvent.self, from: Data($0.utf8))
+                }
+                let windows = rows.filter { $0.event == "backgroundDiagnostics" }
+                #expect(windows.map { $0.details.counts["startMs"] } == [100, 300])
+                let background = try #require(rows.last { $0.event == "background" })
+                let foreground = try #require(rows.last { $0.event == "foreground" })
+                let recovery = rows.filter { $0.event == "codecRecovery" }
+                #expect(recovery.map { $0.details.codes["outcome"] } == ["started", "succeeded"])
+                for row in recovery {
+                    #expect(row.attemptID == attempt.id)
+                    #expect(row.sessionID == session)
+                    #expect(row.streamID == stream)
+                    #expect(row.seq > background.seq && row.seq < foreground.seq)
+                    #expect(row.details.counts == ["status": -12903, "backgroundStartMs": 300])
+                    #expect(row.details.codes["operation"] == "compression callback")
+                }
+                #expect(!rows.contains { $0.event == "videoFailure" || $0.event == "liveFailed" })
+                let lines = report.split(separator: "\n").filter {
+                    $0.contains("Локальное восстановление VideoToolbox")
+                }
+                #expect(lines.count == 2)
+                for fragment in [
+                    "сессия \(session.uuidString.prefix(8))", "поток \(stream.uuidString.prefix(8))",
+                    "status=-12903", "operation=compression callback", "backgroundStartMs=300",
+                ] {
+                    #expect(lines.allSatisfy { $0.contains(fragment) })
+                }
+                #expect(lines.first?.contains("outcome=started") == true)
+                #expect(lines.last?.contains("outcome=succeeded") == true)
+                #expect(report.contains("Начало окна: +300 мс процесса."))
+                #expect(report.contains("Разрыв или смена потока не записаны"))
+                for secret in secrets {
+                    #expect(!jsonl.contains(secret))
+                    #expect(!report.contains(secret))
+                }
+            }
+        }
+
         @Test func legacyBackgroundReportOmitsLocationCallback() throws {
             let attempt = try rideAttempt([
                 RideReportRow(.backgroundDiagnostics, at: 100, details: .init(counts: ["locationSample": 0]))

@@ -75,6 +75,116 @@ struct RTPStreamTests {
         await newStream.close()
     }
 
+    @Test func codecReplacementDropsQueuedOldFramesAndSendsFreshParametersBeforeIDR() async {
+        let sender = ControlledRTPSender(blockFirstPacket: true)
+        let stream = makeStream(sender: sender)
+        let old = DashCodecGeneration()
+        let fresh = DashCodecGeneration()
+        let sps = Data([0x67, 0x42, 0, 0x15])
+        let pps = Data([0x68, 0x01])
+        let idr = Data([0x65, 0x55])
+
+        #expect(await stream.enqueue(unit(byte: 0x10, pts: 0)) == .accepted)
+        await sender.waitForPacketCount(1)
+        for index in 1...4 {
+            #expect(
+                await stream.enqueue(
+                    EncodedAccessUnit(
+                        annexB: annexB(Data([0x41, UInt8(index)])),
+                        presentationTime: .milliseconds(index), isKeyFrame: false, codecGeneration: old)
+                ) == .accepted)
+        }
+
+        old.invalidate()
+        await stream.updateCodecConfiguration(annexB(sps, pps))
+        #expect(
+            await stream.enqueue(
+                EncodedAccessUnit(
+                    annexB: annexB(idr), presentationTime: .milliseconds(10), isKeyFrame: true,
+                    codecGeneration: fresh)
+            ) == .accepted)
+        await sender.release()
+        await sender.waitForPacketCount(2)
+        let packets = await sender.snapshot()
+        #expect(packets.count == 2)
+        #expect(packets.last.map { Data($0.dropFirst(12)) } == annexB(sps, pps, idr).dropFirst(4))
+        #expect(packets.last.map { rtpTimestamp($0) } == 900)
+        await stream.close()
+    }
+
+    @Test("A discarded FU-A suffix consumes no sequence numbers before the new IDR", arguments: [0, 1])
+    func discardedFragmentsDoNotConsumeSequenceNumbers(sentFragments: Int) async throws {
+        let (pending, pendingContinuation) = AsyncStream<Void>.makeStream()
+        let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+        let (sent, sentContinuation) = AsyncStream<Data>.makeStream()
+        let old = DashCodecGeneration()
+        let fresh = DashCodecGeneration()
+        let stream = RTPStream(
+            sequenceNumber: UInt16.max,
+            timestampBase: 0,
+            ssrc: 1,
+            send: { packet, generation in
+                let pendingSequence = UInt16.max &+ UInt16(sentFragments)
+                let sequence = UInt16(packet[2]) << 8 | UInt16(packet[3])
+                if generation === old, sequence == pendingSequence {
+                    pendingContinuation.yield()
+                    var iterator = release.makeAsyncIterator()
+                    _ = await iterator.next()
+                }
+                guard generation?.isValid != false else { return .obsoleteCodecGeneration }
+                sentContinuation.yield(packet)
+                return .sent
+            },
+            closeTransport: { sentContinuation.finish() }
+        )
+
+        var nal = Data([0x41])
+        nal.append(Data(repeating: 0xAB, count: RTPPacketizer.maximumPayloadSize * 2))
+        #expect(
+            await stream.enqueue(
+                EncodedAccessUnit(
+                    annexB: annexB(nal), presentationTime: .milliseconds(5), isKeyFrame: false,
+                    codecGeneration: old)
+            ) == .accepted)
+        var pendingIterator = pending.makeAsyncIterator()
+        _ = await pendingIterator.next()
+
+        old.invalidate()
+        let sps = Data([0x67, 0x42, 0, 0x15])
+        let pps = Data([0x68, 0x01])
+        let idr = Data([0x65, 0x55])
+        await stream.updateCodecConfiguration(annexB(sps, pps))
+        #expect(
+            await stream.enqueue(
+                EncodedAccessUnit(
+                    annexB: annexB(idr), presentationTime: .milliseconds(10), isKeyFrame: true,
+                    codecGeneration: fresh)
+            ) == .accepted)
+        releaseContinuation.finish()
+
+        var packets: [Data] = []
+        var sentIterator = sent.makeAsyncIterator()
+        while packets.count <= sentFragments, let packet = await sentIterator.next() {
+            packets.append(packet)
+        }
+        await stream.close()
+
+        let expectedSequences = sentFragments == 0 ? [UInt16.max] : [UInt16.max, 0]
+        #expect(packets.map { UInt16($0[2]) << 8 | UInt16($0[3]) } == expectedSequences)
+        #expect(packets.map { uint32($0, at: 8) } == Array(repeating: 1, count: sentFragments + 1))
+        if sentFragments == 1 {
+            let fragment = try #require(packets.first)
+            #expect((fragment[12] & 0x1F) == 28)
+            #expect((fragment[13] & 0xC0) == 0x80)
+            #expect((fragment[1] & 0x80) == 0)
+        }
+        let replacement = try #require(packets.last)
+        #expect((replacement[1] & 0x80) != 0)
+        #expect(replacement.dropFirst(12) == annexB(sps, pps, idr).dropFirst(4))
+        #expect(rtpTimestamp(replacement) == 900)
+        #expect(await stream.terminalFailure == nil)
+    }
+
     @Test("Codec config is cached separately and does not consume presentation time")
     func separateConfigDoesNotAdvanceTimeline() async {
         let sender = ControlledRTPSender(blockFirstPacket: false)
@@ -106,7 +216,7 @@ struct RTPStreamTests {
             sequenceNumber: 0,
             timestampBase: 0,
             ssrc: 1,
-            send: { _ in throw SyntheticRTPSendError.unavailable },
+            send: { _, _ in throw SyntheticRTPSendError.unavailable },
             closeTransport: { await recorder.close() }
         )
         let observedFailure = Task<RTPStreamFailure?, Never> {
@@ -132,7 +242,10 @@ struct RTPStreamTests {
             sequenceNumber: 0,
             timestampBase: timestampBase,
             ssrc: ssrc,
-            send: { packet in await sender.send(packet) },
+            send: { packet, _ in
+                await sender.send(packet)
+                return .sent
+            },
             closeTransport: { await sender.closeTransport() }
         )
     }

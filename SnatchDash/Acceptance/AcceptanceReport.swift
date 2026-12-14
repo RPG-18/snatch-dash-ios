@@ -144,6 +144,9 @@
             let status = row.details.flags["complete"] == true ? "до возврата" : "неполный интервал"
             let duration = counts["durationMs", default: 0]
             var lines = ["seq \(row.seq) — Фоновая диагностика: \(duration) мс (\(status))."]
+            if let start = counts["startMs"] {
+                lines.append("Начало окна: +\(start) мс процесса.")
+            }
             if let delay = counts["maxTickDelayMs"] {
                 lines.append("Макс. опоздание кадрового тика: \(delay) мс.")
             }
@@ -189,7 +192,12 @@
             fields += row.details.codes.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
             if let signing = row.details.signing { fields.append(signingDescription(signing)) }
             if let wan = row.details.wan { fields.append(wanDescription(wan)) }
-            let label = row.event == AcceptanceFact.traffic.rawValue ? "Обмен (локальные UDP)" : row.event
+            let label =
+                switch AcceptanceFact(rawValue: row.event) {
+                case .traffic: "Обмен (локальные UDP)"
+                case .codecRecovery: "Локальное восстановление VideoToolbox"
+                default: row.event
+                }
             return "seq \(row.seq), +\(row.elapsedMs) мс — \(label)"
                 + (fields.isEmpty ? "" : ": " + fields.joined(separator: "; "))
         }

@@ -22,12 +22,14 @@ extension DashConnectionServices {
                             trafficGate: gate
                         )
                         return RTPStream(
-                            send: { packet in
+                            send: { packet, generation in
                                 #if DEBUG && os(iOS)
                                     let ticket = acceptanceWire.ticket()
                                 #endif
+                                let result: DashDatagramSendResult
                                 do {
-                                    try await socket.send(packet, host: peer, port: 5000)
+                                    result = try await socket.send(
+                                        packet, host: peer, port: 5000, codecGeneration: generation)
                                 } catch {
                                     #if DEBUG && os(iOS)
                                         if let ticket, !(error is CancellationError) {
@@ -45,8 +47,11 @@ extension DashConnectionServices {
                                     throw error
                                 }
                                 #if DEBUG && os(iOS)
-                                    if let ticket { acceptanceWire.count(.rtpTX, ticket: ticket) }
+                                    if let ticket, result == .sent {
+                                        acceptanceWire.count(.rtpTX, ticket: ticket)
+                                    }
                                 #endif
+                                return result
                             },
                             closeTransport: { await socket.close() }
                         )

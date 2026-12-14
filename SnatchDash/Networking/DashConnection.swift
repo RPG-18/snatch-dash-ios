@@ -359,6 +359,7 @@ actor DashConnection {
         let pending = opening
         let pipeline = videoPipeline
         guard old != nil || pending != nil || pipeline != nil else { return }
+        pipeline?.invalidateSession()
         videoRevision &+= 1
         videoPipeline = nil
         snapshot.videoState = .stopped
@@ -705,6 +706,7 @@ actor DashConnection {
 
     private func sessionEnded(_ message: String, owner: UUID) {
         guard sessionFailure == nil else { return }
+        videoPipeline?.invalidateSession()
         #if DEBUG && os(iOS)
             acceptance?.record(.sessionEnded, session: owner)
         #endif
@@ -796,6 +798,7 @@ actor DashConnection {
 
         private func retireAcceptanceVideo() {
             guard let pipeline = videoPipeline else { return }
+            pipeline.invalidateSession()
             videoPipeline = nil
             videoRevision &+= 1
             snapshot.videoState = .stopped
