@@ -68,44 +68,71 @@ struct MapBackgroundBarrier: Hashable, Sendable {
 
 /// Correlates registrations with the delegate callback before its event enters the stream.
 final class MapBackgroundBatches: Sendable {
-    private enum State {
+    private enum State: Sendable {
         case open(UUID), early(UUID), ready(UUID)
     }
 
-    private let states = OSAllocatedUnfairLock(initialState: [String: State]())
+    private struct SessionState: Sendable {
+        var current: State?
+        var retired: [UUID] = []
+    }
+
+    private let states = OSAllocatedUnfairLock(initialState: [String: SessionState]())
+
+    private func updateSession<T: Sendable>(_ identifier: String, _ update: @Sendable (inout SessionState) -> T) -> T {
+        states.withLock { states in
+            let result = update(&states[identifier, default: SessionState()])
+            if let state = states[identifier], state.current == nil, state.retired.isEmpty {
+                states[identifier] = nil
+            }
+            return result
+        }
+    }
 
     func register(_ identifier: String) -> MapBackgroundBarrier? {
-        states.withLock { states in
+        updateSession(identifier) { state in
             let batch: UUID
-            switch states[identifier] {
+            switch state.current {
             case .open(let current):
                 batch = current
             case .early(let early):
-                states[identifier] = nil
+                state.current = nil
                 batch = early
             case .ready:
-                states[identifier] = nil
+                state.current = nil
                 return nil
             case nil:
                 batch = UUID()
-                states[identifier] = .open(batch)
+                state.current = .open(batch)
             }
             return MapBackgroundBarrier(identifier: identifier, batch: batch)
         }
     }
 
-    func emit(_ identifier: String) -> MapBackgroundBarrier {
+    func retire(_ barrier: MapBackgroundBarrier) {
         states.withLock { states in
+            guard case .open(barrier.batch) = states[barrier.identifier]?.current else { return }
+            states[barrier.identifier]?.retired.append(barrier.batch)
+            states[barrier.identifier]?.current = nil
+        }
+    }
+
+    func emit(_ identifier: String) -> MapBackgroundBarrier {
+        updateSession(identifier) { state in
             let batch: UUID
-            switch states[identifier] {
-            case .open(let current):
-                states[identifier] = nil
-                batch = current
-            case .early(let early), .ready(let early):
-                batch = early
-            case nil:
-                batch = UUID()
-                states[identifier] = .early(batch)
+            if !state.retired.isEmpty {
+                batch = state.retired.removeFirst()
+            } else {
+                switch state.current {
+                case .open(let current):
+                    state.current = nil
+                    batch = current
+                case .early(let early), .ready(let early):
+                    batch = early
+                case nil:
+                    batch = UUID()
+                    state.current = .early(batch)
+                }
             }
             return MapBackgroundBarrier(identifier: identifier, batch: batch)
         }
@@ -113,8 +140,8 @@ final class MapBackgroundBatches: Sendable {
 
     func processed(_ barrier: MapBackgroundBarrier) {
         states.withLock { states in
-            if case .early(barrier.batch) = states[barrier.identifier] {
-                states[barrier.identifier] = .ready(barrier.batch)
+            if case .early(barrier.batch) = states[barrier.identifier]?.current {
+                states[barrier.identifier]?.current = .ready(barrier.batch)
             }
         }
     }
@@ -139,6 +166,9 @@ final class MapBackgroundDeliveries {
         guard let index = pending[identifier]?.firstIndex(where: { $0.id == id }),
             let handler = pending[identifier]?.remove(at: index)
         else { return }
+        if pending[identifier]?.contains(where: { $0.batch == handler.batch }) != true {
+            batches.retire(MapBackgroundBarrier(identifier: identifier, batch: handler.batch))
+        }
         if pending[identifier]?.isEmpty == true { pending[identifier] = nil }
         handler.completion()
     }

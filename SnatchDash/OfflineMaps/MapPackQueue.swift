@@ -5,18 +5,18 @@ extension MapPackManager {
         try store.prepare()
         let active = await transfer.activeAttempts()
         let saved = try store.load()
-        let known: Set<UUID>
+        let recovery: (known: Set<UUID>, hasReceipt: Bool)
         if saved.commit != nil {
             let lease = try await access.acquireWriter()
             defer { withExtendedLifetime(lease) {} }
-            known = try restoreJournal(store.resolving(saved), active: active)
+            recovery = try restoreJournal(store.resolving(saved), active: active)
         } else {
-            known = try restoreJournal(saved, active: active)
+            recovery = try restoreJournal(saved, active: active)
         }
-        for attempt in active.subtracting(known) { await transfer.cancel(attemptID: attempt) }
-        try store.discardOrphans(keeping: known)
-        try refreshInventory()
-        notify()
+        for attempt in active.subtracting(recovery.known) { await transfer.cancel(attemptID: attempt) }
+        try store.discardOrphans(keeping: recovery.known)
+        try refreshInventory(forceNotification: true)
+        if recovery.hasReceipt { removeCompletionReceipt() }
         if let op = journal.operations.first(where: { $0.phase.occupiesTransferSlot }),
             let attempt = op.attemptID, case .install(let allowsCellular) = op.command
         {
@@ -31,8 +31,19 @@ extension MapPackManager {
         }
     }
 
-    private func restoreJournal(_ saved: MapPackJournal, active: Set<UUID>) throws -> Set<UUID> {
+    private func restoreJournal(
+        _ saved: MapPackJournal, active: Set<UUID>
+    ) throws -> (known: Set<UUID>, hasReceipt: Bool) {
+        let receipt = try store.loadReceipt()
         var next = saved
+        if let receipt,
+            let index = next.operations.firstIndex(where: {
+                $0.id == receipt.operation.id && $0.attemptID == receipt.attempt && $0.phase.occupiesTransferSlot
+                    && $0.code == receipt.operation.code && $0.command == receipt.operation.command
+            })
+        {
+            next.operations[index] = receipt.operation
+        }
         var known: Set<UUID> = []
         for index in next.operations.indices {
             var op = next.operations[index]
@@ -79,11 +90,12 @@ extension MapPackManager {
             next.operations[index] = op
         }
         try persist(next)
-        return known
+        return (known, receipt != nil)
     }
 
     func drive() {
-        guard storageError == nil, journal.commit == nil, pendingCompletion == nil else { return }
+        guard storageError == nil, journal.commit == nil, pendingCompletion == nil, pendingRemovalConflict == nil
+        else { return }
         for op in journal.operations where jobs[op.id] == nil {
             switch op.phase {
             case .verifying, .waitingForReaders, .retrying:
@@ -202,6 +214,7 @@ extension MapPackManager {
             }
             drive()
         case .backgroundEventsFinished(let barrier):
+            await flushBeforeBackgroundFinish()
             await finishBackground(barrier)
         }
     }
@@ -213,29 +226,101 @@ extension MapPackManager {
         }
     }
 
-    func persistPendingCompletion() throws {
-        guard let (attempt, result) = pendingCompletion else { return }
+    private func flushBeforeBackgroundFinish() async {
+        guard let attempt = pendingCompletion?.attempt, receiptedAttempt != attempt else { return }
+        let clock = ContinuousClock()
+        if backgroundFlushDeadline?.attempt != attempt {
+            backgroundFlushDeadline = (attempt, clock.now.advanced(by: backgroundFlushTimeout))
+        }
+        guard let deadline = backgroundFlushDeadline?.deadline else { return }
+        while pendingCompletion?.attempt == attempt, receiptedAttempt != attempt, !Task.isCancelled,
+            clock.now < deadline
+        {
+            do {
+                if try persistPendingCompletion() {
+                    try refreshInventory()
+                    drive()
+                }
+                return
+            } catch {
+                guard receiptedAttempt != attempt else { return }
+                let remaining = clock.now.duration(to: deadline)
+                guard remaining > .zero else { return }
+                do {
+                    try await Task.sleep(for: min(.milliseconds(250), remaining))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func persistPendingCompletion() throws -> Bool {
+        guard let (attempt, result) = pendingCompletion else { return true }
         guard let index = transferIndex(attempt) else {
             pendingCompletion = nil
+            backgroundFlushDeadline = nil
             acknowledgeLateCompletion(attempt)
-            return
+            return cleanReceipt(for: attempt)
         }
-        let op = journal.operations[index]
-        switch result {
-        case .success:
-            try transition(op.id) { $0.phase = .verifying }
-        case .failure(.resumeConflict):
-            try prepareRetry(op.id, reason: .resumeConflict)
-        case .failure(.interrupted(_, let data?)) where !op.resumed:
-            try transition(op.id) {
-                $0.resumeData = data
-                $0.phase = .queued
+        let op = Self.completedOperation(journal.operations[index], result: result)
+        do {
+            try transition(op.id) { $0 = op }
+        } catch {
+            if receiptedAttempt != attempt {
+                do {
+                    try store.saveReceipt(MapCompletionReceipt(attempt: attempt, operation: op))
+                    receiptedAttempt = attempt
+                } catch {
+                    // The journal error remains visible; keep the transfer unacknowledged.
+                }
             }
-        case .failure(let failure):
-            try recordFailure(op.id, Self.failure(failure))
+            throw error
         }
         pendingCompletion = nil
+        backgroundFlushDeadline = nil
+        switch op.phase {
+        case .failed, .retrying: discard(attempt)
+        default: break
+        }
         transfer.acknowledgeCompletion(attemptID: attempt)
+        return cleanReceipt(for: attempt)
+    }
+
+    private func cleanReceipt(for attempt: UUID) -> Bool {
+        guard receiptedAttempt == attempt else { return true }
+        receiptedAttempt = nil
+        return removeCompletionReceipt()
+    }
+
+    @discardableResult
+    private func removeCompletionReceipt() -> Bool {
+        do {
+            try store.removeReceipt()
+            return true
+        } catch {
+            reportStorageError(error)
+            return false
+        }
+    }
+
+    private static func completedOperation(
+        _ operation: MapPackOperation, result: Result<URL, MapTransfer.Failure>
+    ) -> MapPackOperation {
+        var op = operation
+        switch result {
+        case .success:
+            op.phase = .verifying
+        case .failure(.resumeConflict):
+            setPhase(.retrying(.resumeConflict), of: &op)
+        case .failure(.interrupted(_, let data?)) where !op.resumed:
+            op.resumeData = data
+            op.phase = .queued
+        case .failure(let failure):
+            setPhase(.failed(Self.failure(failure)), of: &op)
+        }
+        return op
     }
 
     private func verify(_ op: MapPackOperation) async {
@@ -267,26 +352,34 @@ extension MapPackManager {
         }
     }
 
+    private static func setPhase(_ phase: MapPackOperation.Phase, of op: inout MapPackOperation) {
+        op.phase = phase
+        op.verifiedIdentity = nil
+        op.resumeData = nil
+        if case .retrying = phase { op.attemptID = nil }
+    }
+
     private func prepareRetry(_ id: UUID, reason: MapPackOperation.RetryReason) throws {
         let attempt = operation(id)?.attemptID
-        try transition(id) {
-            $0.phase = .retrying(reason)
-            $0.verifiedIdentity = nil
-            $0.attemptID = nil
-            $0.resumeData = nil
-        }
+        try transition(id) { Self.setPhase(.retrying(reason), of: &$0) }
         if let attempt { discard(attempt) }
     }
+
+    private static var retryLimit: Int { 2 }
 
     private func retry(_ op: MapPackOperation, reason: MapPackOperation.RetryReason) async {
         guard case .install(let allowsCellular) = op.command else { return }
         let id = op.id
+        if reason == .resumeConflict, op.retries >= Self.retryLimit {
+            fail(id, MapPackFailure.retryLimit)
+            return
+        }
         do {
             let latest = try await catalog.refresh(allowsCellular: allowsCellular)
             guard isCurrent(op) else { return }
             if reason == .integrity, latest.generatedAt == op.generatedAt { throw MapPackFailure.integrity }
             guard let replacement = latest.region(op.code) else { throw MapPackFailure.notInCatalog }
-            guard op.retries < 2 else { throw MapPackFailure.retryLimit }
+            guard op.retries < Self.retryLimit else { throw MapPackFailure.retryLimit }
             try transition(id) {
                 $0.region = replacement
                 $0.generatedAt = latest.generatedAt
@@ -314,11 +407,7 @@ extension MapPackManager {
 
     private func recordFailure(_ id: UUID, _ error: any Error) throws {
         guard let op = operation(id), !op.phase.isTerminal else { return }
-        try transition(id) {
-            $0.phase = .failed(MapPackFailure(error))
-            $0.verifiedIdentity = nil
-            $0.resumeData = nil
-        }
+        try transition(id) { Self.setPhase(.failed(MapPackFailure(error)), of: &$0) }
         if let attempt = op.attemptID { discard(attempt) }
     }
 

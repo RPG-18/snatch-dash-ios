@@ -202,13 +202,20 @@ final class MapTransfer: MapTransferring {
 
     func activeAttempts() async -> Set<UUID> {
         let tasks = await allTasks()
-        await withCheckedContinuation { continuation in
-            delegateQueue.addBarrierBlock { continuation.resume() }
+        return await Self.snapshotAttempts(tasks) {
+            await withCheckedContinuation { continuation in
+                self.delegateQueue.addBarrierBlock { continuation.resume() }
+            }
+            return self.completed.withLock { $0 }
         }
-        let running = Set(
-            tasks.lazy.filter { $0.state != .completed }.compactMap { Self.attemptID($0.taskDescription) })
-        // A task can disappear from URLSession before its queued result reaches the manager.
-        return completed.withLock { $0 }.union(running)
+    }
+
+    static func snapshotAttempts(
+        _ tasks: [URLSessionTask], drain: @Sendable () async -> Set<UUID>
+    ) async -> Set<UUID> {
+        // Task metadata can change while the delegate drains queued completions.
+        let listed = Set(tasks.lazy.compactMap { attemptID($0.taskDescription) })
+        return await drain().union(listed)
     }
 
     func acknowledgeCompletion(attemptID: UUID) {

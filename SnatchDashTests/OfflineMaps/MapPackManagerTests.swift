@@ -36,6 +36,51 @@ struct MapPackManagerTests {
         #expect(final.inventory.map(\.fileName) == ["south.pmtiles"])
     }
 
+    enum RejectedInventoryCommand: CaseIterable, Sendable { case installManual, removeManual, removeMissing }
+
+    @Test(arguments: RejectedInventoryCommand.allCases)
+    func rejectedCommandNotifiesExistingInventorySubscribers(_ command: RejectedInventoryCommand) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let scenario = Scenario(root: root, packs: ["north": bytes])
+        try await scenario.install("north", bytes: bytes)
+        let manager = scenario.manager
+        let updates = await manager.updates()
+        let before = await manager.snapshot()
+        let initial = try #require(before.inventory.first)
+        guard case .managed = initial.origin else {
+            Issue.record("Expected managed inventory before the external change")
+            return
+        }
+
+        let target = scenario.store.file(named: initial.fileName)
+        let expected: [MapPackInventory]
+        if command == .removeMissing {
+            try FileManager.default.removeItem(at: target)
+            expected = []
+            await #expect(throws: MapPackFailure.notInstalled) { try await manager.remove("north") }
+        } else {
+            let manual = try MapTestFiles.archive("external edit")
+            try manual.write(to: target, options: .atomic)
+            expected = [MapPackInventory(fileName: initial.fileName, size: Int64(manual.count), origin: .manual)]
+            if command == .installManual {
+                await #expect(throws: MapPackFailure.changedOnDisk) {
+                    try await manager.install("north", allowsCellular: false)
+                }
+            } else {
+                await #expect(throws: MapPackFailure.changedOnDisk) { try await manager.remove("north") }
+            }
+        }
+
+        let updated = try await mapTestWait(updates) { $0.inventory == expected }
+        let current = await manager.snapshot()
+        #expect(updated.inventory == current.inventory)
+        #expect(updated.operations == before.operations)
+        #expect(current.operations == before.operations)
+        #expect(scenario.transfer.requestCount == 1)
+    }
+
     @Test(arguments: [false, true])
     func unavailableNetworkKeepsTheSameTransferSlot(_ cancelWhileWaiting: Bool) async throws {
         let root = try MapTestFiles.makeRoot()
@@ -154,6 +199,132 @@ struct MapPackManagerTests {
         #expect(await scenario.transfer.activeAttempts().isEmpty)
         #expect(await manager.snapshot().storageError == nil)
         #expect(try MapPackStore.itemExists(store.file(named: "north.pmtiles")) == (outcome == .success))
+    }
+
+    @Test(arguments: PendingOutcome.allCases)
+    func completionReceiptSurvivesProcessRestart(_ outcome: PendingOutcome) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let store = MapPackStore(root: root.appending(path: "state"), maps: root.appending(path: "maps"))
+        let blocked = OSAllocatedUnfairLock(initialState: false)
+        let (barriers, sink) = AsyncStream.makeStream(of: MapBackgroundBarrier.self)
+        defer { sink.finish() }
+        let scenario = Scenario(
+            root: root, packs: ["north": bytes],
+            saveJournal: { journal in
+                if blocked.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
+                try store.save(journal)
+            }, finishBackground: { sink.yield($0) })
+        let id = try await scenario.manager.install("north", allowsCellular: false)
+        let request = try await mapTestWait(scenario.transfer.requests) { _ in true }
+        blocked.withLock { $0 = true }
+
+        switch outcome {
+        case .success, .cancel: try scenario.transfer.finish(request, bytes: bytes)
+        case .http: scenario.transfer.send(request, result: .failure(.httpStatus(503)))
+        case .resume: scenario.transfer.send(request, result: .failure(try Self.resumableInterruption(request)))
+        case .conflict: scenario.transfer.send(request, result: .failure(.resumeConflict))
+        }
+        let barrier = MapBackgroundBatches().emit("wifi")
+        scenario.transfer.finishBackground(barrier)
+        _ = try await mapTestWait(barriers) { $0 == barrier }
+        #expect(try store.loadReceipt()?.attempt == request.attempt)
+
+        if outcome == .cancel {
+            var cancelled = try store.load()
+            cancelled.operations[0].phase = .cancelled
+            try store.save(cancelled)
+        }
+        let restored = Scenario(
+            root: root, packs: ["north": bytes],
+            saveJournal: { journal in
+                if blocked.withLock({ $0 }) { throw CocoaError(.fileWriteOutOfSpace) }
+                try store.save(journal)
+            })
+        await restored.catalog.set(generation: "fresh", packs: ["north": bytes])
+        await #expect {
+            try await restored.manager.start()
+        } throws: { ($0 as? CocoaError)?.code == .fileWriteOutOfSpace }
+        #expect(try store.loadReceipt()?.attempt == request.attempt)
+        blocked.withLock { $0 = false }
+        try await restored.manager.start()
+        #expect(try store.loadReceipt() == nil)
+        switch outcome {
+        case .success:
+            _ = try await restored.wait(id, .complete)
+            #expect(try Data(contentsOf: store.file(named: "north.pmtiles")) == bytes)
+            #expect(restored.transfer.requestCount == 0)
+        case .http:
+            _ = try await restored.wait(id, .failed(.http(503)))
+            #expect(restored.transfer.requestCount == 0)
+        case .resume, .conflict:
+            let next = try await mapTestWait(restored.transfer.requests) { _ in true }
+            #expect(next.attempt != request.attempt)
+            #expect(next.usedResumeData == (outcome == .resume))
+            if outcome == .conflict {
+                #expect(await restored.manager.operation(id)?.generatedAt == "fresh")
+            }
+            try restored.transfer.finish(next, bytes: bytes)
+            _ = try await restored.wait(id, .complete)
+        case .cancel:
+            _ = try await restored.wait(id, .cancelled)
+            #expect(restored.transfer.requestCount == 0)
+            #expect(try !MapPackStore.itemExists(store.file(named: "north.pmtiles")))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func backgroundFlushHandlesFailureOfBothWrites(_ hasBudget: Bool) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let store = MapPackStore(root: root.appending(path: "state"), maps: root.appending(path: "maps"))
+        let receipt = store.root.appending(path: "pending-completion.json")
+        let blocked = OSAllocatedUnfairLock(initialState: false)
+        let deliveries = OSAllocatedUnfairLock(initialState: 0)
+        let (barriers, sink) = AsyncStream.makeStream(of: MapBackgroundBarrier.self)
+        let (failures, failureSink) = AsyncStream.makeStream(of: Void.self)
+        defer {
+            sink.finish()
+            failureSink.finish()
+        }
+        let scenario = Scenario(
+            root: root, packs: ["north": bytes],
+            saveJournal: { journal in
+                if blocked.withLock({ $0 }) {
+                    failureSink.yield(())
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try store.save(journal)
+            },
+            finishBackground: {
+                deliveries.withLock { $0 += 1 }
+                sink.yield($0)
+            }, backgroundFlushTimeout: hasBudget ? .seconds(5) : .zero)
+        let id = try await scenario.manager.install("north", allowsCellular: false)
+        let request = try await mapTestWait(scenario.transfer.requests) { _ in true }
+        try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: false)
+        blocked.withLock { $0 = true }
+        scenario.transfer.send(request, result: .failure(.httpStatus(503)))
+        let barrier = MapBackgroundBatches().emit("wifi")
+        if hasBudget {
+            _ = try await mapTestWait(failures) { _ in true }
+            blocked.withLock { $0 = false }
+        }
+        scenario.transfer.finishBackground(barrier)
+        _ = try await mapTestWait(barriers) { $0 == barrier }
+        if !hasBudget {
+            #expect(await scenario.manager.snapshot().storageError == .noSpace)
+            #expect(try store.load().operations.first?.phase == .transferring)
+            blocked.withLock { $0 = false }
+            try FileManager.default.removeItem(at: receipt)
+            try await scenario.manager.start()
+        }
+        #expect(deliveries.withLock { $0 } == 1)
+        #expect(try store.load().operations.first?.phase == .failed(.http(503)))
+        let snapshot = try await scenario.wait(id, .failed(.http(503)))
+        #expect(snapshot.storageError == nil)
     }
 
     private func finishAfterJournalRecovery(_ scenario: Scenario, outcome: PendingOutcome, bytes: Data) async throws {
@@ -342,14 +513,16 @@ struct MapPackManagerTests {
         #expect(result.operations.first?.retries == 2)
     }
 
-    enum RestoredTransfer: CaseIterable, Sendable { case live, lost, bufferedFailure }
+    enum RestoredTransfer: CaseIterable, Sendable { case live, liveFailure, lost, bufferedFailure }
 
     @Test(arguments: RestoredTransfer.allCases)
     func restartPreservesLiveTransfersAndReportsLostOnes(_ transfer: RestoredTransfer) async throws {
         let root = try MapTestFiles.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = try MapTestFiles.archive()
-        let scenario = Scenario(root: root, packs: ["north": bytes])
+        let (barriers, sink) = AsyncStream.makeStream(of: MapBackgroundBarrier.self)
+        defer { sink.finish() }
+        let scenario = Scenario(root: root, packs: ["north": bytes], finishBackground: { sink.yield($0) })
         try scenario.store.prepare()
         let attempt = UUID()
         let region = MapManifest.Region(
@@ -362,7 +535,7 @@ struct MapPackManagerTests {
         try scenario.store.save(MapPackJournal(operations: [operation]))
         let url = region.url(relativeTo: MapManifest.server)
         switch transfer {
-        case .live:
+        case .live, .liveFailure:
             try scenario.transfer.start(attemptID: attempt, url: url, allowsCellularAccess: false, resumeData: nil)
         case .bufferedFailure:
             scenario.transfer.send(
@@ -381,11 +554,20 @@ struct MapPackManagerTests {
             #expect(await scenario.manager.operation(operation.id)?.attemptID == attempt)
             try scenario.transfer.finish(request, bytes: bytes)
             _ = try await scenario.wait(operation.id, .complete)
+        case .liveFailure:
+            let request = try await mapTestWait(scenario.transfer.requests) { $0.attempt == attempt }
+            #expect(await scenario.manager.operation(operation.id)?.phase == .transferring)
+            scenario.transfer.send(request, result: .failure(.httpStatus(503)))
+            _ = try await scenario.wait(operation.id, .failed(.http(503)))
+            #expect(scenario.transfer.requestCount == 1)
         case .lost:
             _ = try await scenario.wait(operation.id, .failed(.interrupted))
         case .bufferedFailure:
             _ = try await scenario.wait(operation.id, .failed(.http(503)))
         }
+        let barrier = MapBackgroundBatches().emit("wifi")
+        scenario.transfer.finishBackground(barrier)
+        _ = try await mapTestWait(barriers) { $0 == barrier }
         #expect(await scenario.transfer.activeAttempts().isEmpty)
     }
 
@@ -535,41 +717,49 @@ struct MapPackManagerTests {
         return id
     }
 
-    @Test(arguments: [200, 503])
-    func restartRetainsRetryLimitOrSurfacesUpdatedIndexFailure(_ status: Int) async throws {
+    @Test(arguments: [(retries: 2, status: 200), (retries: 2, status: 503), (retries: 1, status: 503)])
+    func restartRetainsRetryLimitOrSurfacesUpdatedIndexFailure(_ retries: Int, _ status: Int) async throws {
         let root = try MapTestFiles.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MapPackStore(root: root.appending(path: "state"), maps: root.appending(path: "maps"))
         try store.prepare()
         var operation = MapPackOperation(id: UUID(), code: "north", command: .install(allowsCellular: false))
         operation.phase = .retrying(.resumeConflict)
-        operation.retries = 2
+        operation.retries = retries
         try store.save(MapPackJournal(operations: [operation]))
         let bytes = try MapTestFiles.archive()
         let transport = MapTestTransfer(staging: store.staging)
+        let indexRequests = OSAllocatedUnfairLock(initialState: 0)
         let catalog = MapCatalog(root: store.root) { request in
-            try MapTestFiles.response(request, status: status, generation: "next", packs: ["north": bytes])
+            indexRequests.withLock { $0 += 1 }
+            return try MapTestFiles.response(request, status: status, generation: "next", packs: ["north": bytes])
         }
         let manager = MapPackManager(root: store.root, maps: store.maps, catalog: catalog, transfer: transport)
         try await manager.start()
         let id = operation.id
-        let expected = MapPackOperation.Phase.failed(status == 200 ? .retryLimit : .http(status))
+        let expected = MapPackOperation.Phase.failed(retries == 2 ? .retryLimit : .http(status))
         _ = try await mapTestWait(await manager.updates()) { snapshot in
             snapshot.operations.contains { $0.id == id && $0.phase == expected }
         }
-        #expect(await transport.activeAttempts().isEmpty)
+        #expect(indexRequests.withLock { $0 } == (retries == 2 ? 0 : 1))
+        #expect(transport.requestCount == 0)
     }
 
-    @Test(arguments: [false, true])
-    func deferredRemovalReportsAnArchiveMovedDuringTheRide(_ writeFails: Bool) async throws {
+    enum RemovalConflictRecovery: CaseIterable, Sendable { case durable, activate, restart }
+
+    @Test(arguments: RemovalConflictRecovery.allCases)
+    func deferredRemovalReportsAnArchiveMovedDuringTheRide(_ recovery: RemovalConflictRecovery) async throws {
         let root = try MapTestFiles.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let bytes = try MapTestFiles.archive()
         let store = MapPackStore(root: root.appending(path: "state"), maps: root.appending(path: "maps"))
+        let blocked = OSAllocatedUnfairLock(initialState: recovery != .durable)
         let scenario = Scenario(
             root: root, packs: ["north": bytes],
             saveJournal: { candidate in
-                if writeFails, candidate.operations.contains(where: { $0.phase == .failed(.changedOnDisk) }) {
+                if blocked.withLock({ $0 }),
+                    candidate.operations.contains(where: { $0.phase == .failed(.changedOnDisk) })
+                {
                     throw CocoaError(.fileWriteOutOfSpace)
                 }
                 try store.save(candidate)
@@ -578,19 +768,21 @@ struct MapPackManagerTests {
 
         let moved = root.appending(path: "north.pmtiles")
         let removal = try await moveWhileRemoving(scenario, to: moved)
-        if writeFails {
+        if recovery != .durable {
             _ = try await mapTestWait(await scenario.manager.updates()) { $0.storageError == .noSpace }
-            #expect(try store.load().commit?.operation == removal)
+            #expect(try store.load().commit == nil)
             #expect(try store.load().operations.first { $0.id == removal }?.phase == .waitingForReaders)
-        } else {
-            let failed = try await scenario.wait(removal, .failed(.changedOnDisk))
-            #expect(failed.inventory.isEmpty)
-            #expect(failed.storageError == nil)
-            let saved = try store.load()
-            #expect(saved.commit == nil)
-            #expect(saved.records.isEmpty)
-            #expect(saved.operations.first { $0.id == removal }?.phase == .failed(.changedOnDisk))
         }
+        blocked.withLock { $0 = false }
+        let recovered = recovery == .restart ? Scenario(root: root, packs: ["north": bytes]) : scenario
+        if recovery != .durable { try await recovered.manager.start() }
+        let failed = try await recovered.wait(removal, .failed(.changedOnDisk))
+        #expect(failed.inventory.isEmpty)
+        #expect(failed.storageError == nil)
+        let saved = try store.load()
+        #expect(saved.commit == nil)
+        #expect(saved.records.isEmpty)
+        #expect(saved.operations.first { $0.id == removal }?.phase == .failed(.changedOnDisk))
         #expect(try Data(contentsOf: moved) == bytes)
     }
 
@@ -724,7 +916,8 @@ extension MapPackManagerTests {
                 .verifyInBackground,
             capacity: @escaping @Sendable (Int64) throws -> Void = { _ in },
             saveJournal: (@Sendable (MapPackJournal) throws -> Void)? = nil,
-            finishBackground: @escaping @Sendable (MapBackgroundBarrier) async -> Void = { _ in }
+            finishBackground: @escaping @Sendable (MapBackgroundBarrier) async -> Void = { _ in },
+            backgroundFlushTimeout: Duration = .seconds(5)
         ) {
             let store = MapPackStore(root: root.appending(path: "state"), maps: root.appending(path: "maps"))
             self.store = store
@@ -736,7 +929,7 @@ extension MapPackManagerTests {
                 root: store.root, maps: store.maps, access: access,
                 catalog: MapCatalog(root: store.root, fetch: { try await catalog.response($0) }),
                 transfer: transport, capacity: capacity, verifyArchive: verifyArchive, saveJournal: saveJournal,
-                finishBackground: finishBackground)
+                finishBackground: finishBackground, backgroundFlushTimeout: backgroundFlushTimeout)
         }
 
         func install(_ code: String, bytes: Data) async throws {

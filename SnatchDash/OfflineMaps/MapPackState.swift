@@ -96,6 +96,11 @@ struct MapPackOperation: Codable, Equatable, Sendable {
     var resumed = false
 }
 
+struct MapCompletionReceipt: Codable, Sendable {
+    let attempt: UUID
+    let operation: MapPackOperation
+}
+
 struct MapPackJournal: Codable, Sendable {
     struct Commit: Codable, Sendable {
         let operation: UUID

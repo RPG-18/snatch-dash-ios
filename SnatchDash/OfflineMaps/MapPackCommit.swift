@@ -11,8 +11,9 @@ extension MapPackManager {
             do {
                 try publish(op)
             } catch {
+                guard pendingRemovalConflict == nil else { return }
                 if journal.commit != nil { try resolvePendingCommit() }
-                if isCurrent(job) { fail(job.id, error) }
+                if storageError == nil, isCurrent(job) { fail(job.id, error) }
             }
         } catch {
             if storageError == nil, isCurrent(job) { fail(job.id, error) }
@@ -33,8 +34,18 @@ extension MapPackManager {
         if let op = operation(intent.operation), op.phase.isTerminal, let attempt = op.attemptID {
             discard(attempt)
         }
-        try refreshInventory()
-        notify()
+        try refreshInventory(forceNotification: true)
+    }
+
+    func persistRemovalConflict(_ id: UUID) throws {
+        guard let index = journal.operations.firstIndex(where: { $0.id == id }) else { return }
+        var next = journal
+        next.records[next.operations[index].code] = nil
+        next.operations[index].phase = .failed(.changedOnDisk)
+        if next.commit?.operation == id { next.commit = nil }
+        try persist(next)
+        pendingRemovalConflict = nil
+        try refreshInventory(forceNotification: true)
     }
 
     private func publish(_ op: MapPackOperation) throws {
@@ -61,27 +72,21 @@ extension MapPackManager {
         let intent = MapPackJournal.Commit(operation: op.id, code: op.code, old: old, new: new)
         var next = journal
         next.commit = intent
-        try persist(next)
-        let phase: MapPackOperation.Phase
+        let withIntent = next
         do {
-            try store.changeFile(intent, stage: source)
-            phase = .complete
-        } catch MapPackFailure.changedOnDisk where op.command == .remove {
-            phase = .failed(.changedOnDisk)
+            try store.changeFile(intent, stage: source) { try persist(withIntent) }
+        } catch MapPackFailure.changedOnDisk where op.command == .remove && storageError == nil {
+            pendingRemovalConflict = op.id
+            try persistRemovalConflict(op.id)
+            return
         }
         next.commit = nil
         next.records[op.code] = new
         if let index = next.operations.firstIndex(where: { $0.id == op.id }) {
-            next.operations[index].phase = phase
+            next.operations[index].phase = .complete
             next.operations[index].verifiedIdentity = nil
         }
-        do {
-            try persist(next)
-        } catch  where phase == .failed(.changedOnDisk) {
-            // The archive was not deleted. Keep the durable intent; do not infer success from absence here.
-            return
-        }
-        try refreshInventory()
-        notify()
+        try persist(next)
+        try refreshInventory(forceNotification: true)
     }
 }

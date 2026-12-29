@@ -11,6 +11,7 @@ struct MapPackStore: Sendable {
     let maps: URL
     var staging: URL { root.appending(path: "staging", directoryHint: .isDirectory) }
     private var journalURL: URL { root.appending(path: "journal.json") }
+    private var receiptURL: URL { root.appending(path: "pending-completion.json") }
 
     func prepare() throws {
         try FileManager.default.createDirectory(at: maps, withIntermediateDirectories: true)
@@ -33,6 +34,27 @@ struct MapPackStore: Sendable {
     func save(_ journal: MapPackJournal) throws {
         try JSONEncoder().encode(journal).write(
             to: journalURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func saveReceipt(_ receipt: MapCompletionReceipt) throws {
+        try JSONEncoder().encode(receipt).write(
+            to: receiptURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func loadReceipt() throws -> MapCompletionReceipt? {
+        do {
+            return try JSONDecoder().decode(MapCompletionReceipt.self, from: Data(contentsOf: receiptURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    func removeReceipt() throws {
+        do {
+            try FileManager.default.removeItem(at: receiptURL)
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+            return
+        }
     }
 
     func inventory(_ records: [String: MapPackRecord]) throws -> [MapPackInventory] {
@@ -126,7 +148,7 @@ struct MapPackStore: Sendable {
         return MapPackRecord(region: region, generatedAt: generatedAt, installedAt: Date(), identity: verifiedIdentity)
     }
 
-    func changeFile(_ commit: MapPackJournal.Commit, stage: URL?) throws {
+    func changeFile(_ commit: MapPackJournal.Commit, stage: URL?, persistIntent: () throws -> Void) throws {
         let filename = (commit.new ?? commit.old)?.region.fileName ?? commit.code + ".pmtiles"
         let target = file(named: filename)
         var coordinationError: NSError?
@@ -135,27 +157,53 @@ struct MapPackStore: Sendable {
             writingItemAt: target, options: stage == nil ? .forDeleting : .forReplacing, error: &coordinationError
         ) { coordinated in
             outcome = Result {
-                try Self.applyCoordinatedChange(commit, stage: stage, target: target, coordinated: coordinated)
+                try Self.applyCoordinatedChange(
+                    commit, stage: stage, target: target, coordinated: coordinated, persistIntent: persistIntent)
             }
         }
-        if let coordinationError { throw coordinationError }
+        if let coordinationError {
+            if stage == nil, Self.isMissing(coordinationError) { throw MapPackFailure.changedOnDisk }
+            throw coordinationError
+        }
         guard let outcome else { throw MapPackFailure.changedOnDisk }
         try outcome.get()
     }
 
     static func applyCoordinatedChange(
-        _ commit: MapPackJournal.Commit, stage: URL?, target: URL, coordinated: URL
+        _ commit: MapPackJournal.Commit, stage: URL?, target: URL, coordinated: URL,
+        hash: (URL) throws -> Data = digestBytes, persistIntent: () throws -> Void
     ) throws {
         guard coordinated.standardizedFileURL.path == target.standardizedFileURL.path,
-            try matches(commit.old, at: coordinated)
+            try matches(commit.old, at: coordinated, hash: hash)
         else { throw MapPackFailure.changedOnDisk }
-        if let stage {
+
+        func checkStage(_ stage: URL) throws {
             guard let verified = commit.new?.identity, try identity(stage) == verified else {
                 throw MapPackFailure.integrity
             }
+        }
+        if let stage { try checkStage(stage) }
+        try persistIntent()
+        guard try matchesIdentity(commit.old, at: coordinated) else { throw MapPackFailure.changedOnDisk }
+        if let stage {
+            try checkStage(stage)
             try publish(stage, to: coordinated, replacing: commit.old != nil)
         } else {
-            try FileManager.default.removeItem(at: coordinated)
+            do {
+                try FileManager.default.removeItem(at: coordinated)
+            } catch let error as NSError where isMissing(error) {
+                throw MapPackFailure.changedOnDisk
+            }
+        }
+    }
+
+    private static func isMissing(_ error: NSError) -> Bool {
+        switch (error.domain, error.code) {
+        case (NSCocoaErrorDomain, NSFileNoSuchFileError), (NSCocoaErrorDomain, NSFileReadNoSuchFileError),
+            (NSPOSIXErrorDomain, Int(ENOENT)):
+            true
+        default:
+            false
         }
     }
 
@@ -225,12 +273,19 @@ struct MapPackStore: Sendable {
         return Data(sha.finalize())
     }
 
-    private static func matches(_ record: MapPackRecord?, at file: URL) throws -> Bool {
-        if let record {
-            guard try identity(file) == record.identity else { return false }
-            return try digest(file) == record.region.sha256.lowercased()
-        }
+    private static func matchesIdentity(_ record: MapPackRecord?, at file: URL) throws -> Bool {
+        if let record { return try identity(file) == record.identity }
         return try attributes(file) == nil
+    }
+
+    private static func matches(
+        _ record: MapPackRecord?, at file: URL, hash: (URL) throws -> Data = digestBytes
+    ) throws -> Bool {
+        guard let record else { return try attributes(file) == nil }
+        guard try identity(file) == record.identity, let expected = decodeDigest(record.region.sha256),
+            try hash(file) == expected
+        else { return false }
+        return try identity(file) == record.identity
     }
 
     private static func attributes(_ url: URL) throws -> [FileAttributeKey: Any]? {

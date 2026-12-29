@@ -69,6 +69,8 @@ final class MapTestTransfer: MapTransferring {
     private let sendRequest: AsyncStream<Request>.Continuation
     private let sendPath: AsyncStream<Path>.Continuation
     private let active = OSAllocatedUnfairLock(initialState: Set<UUID>())
+    private let starts = OSAllocatedUnfairLock(initialState: 0)
+    var requestCount: Int { starts.withLock { $0 } }
     let staging: URL
 
     init(staging: URL) {
@@ -79,6 +81,7 @@ final class MapTestTransfer: MapTransferring {
     }
 
     func start(attemptID: UUID, url: URL, allowsCellularAccess: Bool, resumeData: MapTransfer.ResumeData?) throws {
+        starts.withLock { $0 += 1 }
         _ = active.withLock { $0.insert(attemptID) }
         sendRequest.yield(
             Request(attempt: attemptID, url: url, cellular: allowsCellularAccess, usedResumeData: resumeData != nil))

@@ -47,6 +47,40 @@ struct MapTransferTests {
         return .init(url: mapURL, allowsCellularAccess: false, validator: try #require(MapTransfer.Validator(response)))
     }
 
+    @Test func taskSnapshotPrecedesDelegateDrain() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let plain = session.downloadTask(with: Self.mapURL)
+        let resumed = session.downloadTask(with: Self.mapURL)
+        let unknown = session.downloadTask(with: Self.mapURL)
+        let plainID = UUID()
+        let resumedID = UUID()
+        let completedID = UUID()
+        plain.taskDescription = plainID.uuidString
+        resumed.taskDescription = try MapTransfer.taskDescription(attemptID: resumedID, source: Self.resumableSource())
+
+        let snapshot = await MapTransfer.snapshotAttempts([plain, resumed, unknown]) {
+            plain.taskDescription = nil
+            plain.cancel()
+            return [resumedID, completedID]
+        }
+        #expect(snapshot == [plainID, resumedID, completedID])
+    }
+
+    @Test func listedCompletedTaskStillContributesItsAttempt() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (completions, sink) = AsyncStream.makeStream(of: Void.self)
+        defer { sink.finish() }
+        let id = UUID()
+        let task = session.downloadTask(with: Self.mapURL) { _, _, _ in sink.yield(()) }
+        task.taskDescription = id.uuidString
+        task.cancel()
+        _ = try await mapTestWait(completions) { _ in true }
+        #expect(task.state == .completed)
+        #expect(await MapTransfer.snapshotAttempts([task]) { [] } == [id])
+    }
+
     @Test func successfulResponseMovesTheSystemFileToTheAttemptPath() throws {
         let fixture = Staging()
         defer { fixture.cleanup() }

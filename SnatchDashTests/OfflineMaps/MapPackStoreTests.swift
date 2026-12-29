@@ -165,9 +165,64 @@ struct MapPackStoreTests {
 
         let intent = MapPackJournal.Commit(operation: UUID(), code: "north", old: record, new: nil)
         #expect(throws: MapPackFailure.changedOnDisk) {
-            try MapPackStore.applyCoordinatedChange(intent, stage: nil, target: original, coordinated: moved)
+            try MapPackStore.applyCoordinatedChange(intent, stage: nil, target: original, coordinated: moved) {
+                Issue.record("Persisted removal intent for a moved archive")
+            }
         }
         #expect(try Data(contentsOf: moved) == bytes)
+    }
+
+    @Test(arguments: [false, true])
+    func archiveChangedWhileHashingIsNotMutated(_ replacing: Bool) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let manual = try MapTestFiles.archive("manual")
+        let scenario = MapPackManagerTests.Scenario(root: root, packs: ["north": bytes])
+        try await scenario.install("north", bytes: bytes)
+        let store = scenario.store
+        let record = try #require(try store.load().records["north"])
+        let target = store.file(named: record.region.fileName)
+        let stage = replacing ? MapTransfer.stagedURL(for: UUID(), in: store.staging) : nil
+        let replacement: MapPackRecord?
+        if let stage {
+            try bytes.write(to: stage)
+            replacement = try store.stageRecord(
+                region: record.region, generatedAt: "next", stage: stage,
+                verifiedIdentity: MapPackStore.verify(record.region, at: stage))
+        } else {
+            replacement = nil
+        }
+        let intent = MapPackJournal.Commit(operation: UUID(), code: "north", old: record, new: replacement)
+        #expect(throws: MapPackFailure.changedOnDisk) {
+            try MapPackStore.applyCoordinatedChange(
+                intent, stage: stage, target: target, coordinated: target,
+                hash: { file in
+                    let digest = try MapPackStore.digestBytes(file)
+                    try manual.write(to: file, options: .atomic)
+                    return digest
+                }, persistIntent: { Issue.record("Persisted intent after the archive changed during hashing") })
+        }
+        #expect(try Data(contentsOf: target) == manual)
+        if let stage { #expect(try Data(contentsOf: stage) == bytes) }
+        #expect(try store.load().commit == nil)
+    }
+
+    @Test func failedRemovalIntentLeavesArchiveIntact() async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let scenario = MapPackManagerTests.Scenario(root: root, packs: ["north": bytes])
+        try await scenario.install("north", bytes: bytes)
+        let store = scenario.store
+        let record = try #require(try store.load().records["north"])
+        let target = store.file(named: record.region.fileName)
+        let intent = MapPackJournal.Commit(operation: UUID(), code: "north", old: record, new: nil)
+        #expect {
+            try store.changeFile(intent, stage: nil) { throw CocoaError(.fileWriteOutOfSpace) }
+        } throws: { ($0 as? CocoaError)?.code == .fileWriteOutOfSpace }
+        #expect(try Data(contentsOf: target) == bytes)
+        #expect(try store.load().commit == nil)
     }
 
     @Test func alreadyRemovedArchiveIsNotDeletedAgainAfterRestart() async throws {
@@ -184,8 +239,7 @@ struct MapPackStoreTests {
         let intent = MapPackJournal.Commit(operation: op.id, code: op.code, old: old, new: nil)
         journal.operations = [op]
         journal.commit = intent
-        try store.save(journal)
-        try store.changeFile(intent, stage: nil)
+        try store.changeFile(intent, stage: nil) { try store.save(journal) }
         let manual = try MapTestFiles.archive("manual")
         try manual.write(to: store.file(named: old.region.fileName))
         let resolved = try store.resolving(store.load())
@@ -218,8 +272,12 @@ struct MapPackStoreTests {
         operation.phase = .waitingForReaders
         operation.attemptID = attempt
         let intent = MapPackJournal.Commit(operation: operation.id, code: "north", old: nil, new: record)
-        try store.save(MapPackJournal(operations: [operation], commit: intent))
-        if fileWasPublished { try store.changeFile(intent, stage: stage) }
+        let journal = MapPackJournal(operations: [operation], commit: intent)
+        if fileWasPublished {
+            try store.changeFile(intent, stage: stage) { try store.save(journal) }
+        } else {
+            try store.save(journal)
+        }
         let resolved = try store.resolving(store.load())
         #expect(try store.load().commit?.operation == operation.id)
         try store.save(resolved)

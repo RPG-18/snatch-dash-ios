@@ -80,6 +80,34 @@ struct MapBackgroundEventsTests {
         #expect(calls == [1, 2])
     }
 
+    @Test(arguments: [1, 2])
+    func retiredBarriersCannotFinishNewRegistrations(_ retiredCount: Int) throws {
+        let deliveries = MapBackgroundDeliveries()
+        var calls: [Int] = []
+        let retired = try (1...retiredCount).map { number in
+            let id = try #require(deliveries.register("wifi") { calls.append(number) })
+            let barrier = try #require(deliveries.batches.register("wifi"))
+            deliveries.fail("wifi", id: id)
+            return barrier
+        }
+        let failed = Array(1...retiredCount)
+        #expect(deliveries.register("wifi") { calls.append(3) } != nil)
+        #expect(deliveries.register("cellular") { calls.append(4) } != nil)
+        #expect(calls == failed)
+        for expected in retired {
+            let barrier = deliveries.batches.emit("wifi")
+            #expect(barrier == expected)
+            deliveries.finish(barrier)
+            #expect(calls == failed)
+        }
+        deliveries.finish(deliveries.batches.emit("cellular"))
+        #expect(calls == failed + [4])
+        let current = deliveries.batches.emit("wifi")
+        deliveries.finish(current)
+        deliveries.finish(current)
+        #expect(calls == failed + [4, 3])
+    }
+
     @Test func registrationCanJoinAnEmittedButUnprocessedEarlyBarrier() {
         let deliveries = MapBackgroundDeliveries()
         var calls: [Int] = []

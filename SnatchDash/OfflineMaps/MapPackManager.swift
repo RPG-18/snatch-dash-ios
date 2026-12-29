@@ -16,6 +16,7 @@ actor MapPackManager {
     let verifyArchive: @Sendable (MapManifest.Region, URL) async throws -> MapFileIdentity
     let saveJournal: @Sendable (MapPackJournal) throws -> Void
     let finishBackground: @Sendable (MapBackgroundBarrier) async -> Void
+    let backgroundFlushTimeout: Duration
     var journal = MapPackJournal()
     var inventory: [MapPackInventory] = []
     var storageError: MapPackFailure?
@@ -26,6 +27,9 @@ actor MapPackManager {
     var eventReader: Task<Void, Never>?
     var connectivityJob: Task<Void, Never>?
     var pendingCompletion: (attempt: UUID, result: Result<URL, MapTransfer.Failure>)?
+    var receiptedAttempt: UUID?
+    var pendingRemovalConflict: UUID?
+    var backgroundFlushDeadline: (attempt: UUID, deadline: ContinuousClock.Instant)?
 
     init(
         root: URL, maps: URL, access: MapAccess = .shared, base: URL = MapManifest.server,
@@ -34,7 +38,8 @@ actor MapPackManager {
         verifyArchive: @escaping @Sendable (MapManifest.Region, URL) async throws -> MapFileIdentity = MapPackStore
             .verifyInBackground,
         saveJournal: (@Sendable (MapPackJournal) throws -> Void)? = nil,
-        finishBackground: @escaping @Sendable (MapBackgroundBarrier) async -> Void = { _ in }
+        finishBackground: @escaping @Sendable (MapBackgroundBarrier) async -> Void = { _ in },
+        backgroundFlushTimeout: Duration = .seconds(5)
     ) {
         let store = MapPackStore(root: root, maps: maps)
         self.store = store
@@ -46,6 +51,7 @@ actor MapPackManager {
         self.verifyArchive = verifyArchive
         self.saveJournal = saveJournal ?? { try store.save($0) }
         self.finishBackground = finishBackground
+        self.backgroundFlushTimeout = backgroundFlushTimeout
     }
 
     deinit {
@@ -63,13 +69,13 @@ actor MapPackManager {
     private func activate() async throws {
         if let reconciliation {
             try await reconciliation.value
+            if let id = pendingRemovalConflict { try persistRemovalConflict(id) }
             if journal.commit != nil {
                 let lease = try await access.acquireWriter()
                 defer { withExtendedLifetime(lease) {} }
                 if journal.commit != nil { try resolvePendingCommit() }
             }
-            try persistPendingCompletion()
-            if storageError != nil { try refreshInventory() }
+            if try persistPendingCompletion(), storageError != nil { try refreshInventory() }
         } else {
             let task = Task { try await self.restore() }
             reconciliation = task
@@ -99,7 +105,6 @@ actor MapPackManager {
     func reconcileInventory() async throws -> Snapshot {
         try await start()
         try refreshInventory()
-        notify()
         return snapshot()
     }
 
@@ -209,13 +214,16 @@ actor MapPackManager {
         notify()
     }
 
-    func refreshInventory() throws {
+    func refreshInventory(forceNotification: Bool = false) throws {
         do {
-            inventory = try store.inventory(journal.records)
-            if storageError != nil, journal.commit == nil, pendingCompletion == nil {
-                storageError = nil
-                notify()
-            }
+            let updated = try store.inventory(journal.records)
+            let changed = updated != inventory
+            inventory = updated
+            let clearedError =
+                storageError != nil && journal.commit == nil && pendingCompletion == nil
+                && pendingRemovalConflict == nil
+            if clearedError { storageError = nil }
+            if changed || clearedError || forceNotification { notify() }
         } catch {
             reportStorageError(error)
             throw error
