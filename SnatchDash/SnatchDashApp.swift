@@ -3,6 +3,8 @@ import YandexMapsMobile
 
 @main
 struct SnatchDashApp: App {
+    @UIApplicationDelegateAdaptor(MapBackgroundEvents.self) private var mapBackgroundEvents
+    @Environment(\.scenePhase) private var phase
     @State private var connection = DashConnectionModel()
 
     init() {
@@ -16,6 +18,13 @@ struct SnatchDashApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(model: connection)
+                .task(id: phase) {
+                    guard phase == .active else { return }
+                    await MapBackgroundEvents.start()
+                    #if DEBUG
+                        await MapBackgroundEvents.requestAcceptanceDownload()
+                    #endif
+                }
         }
     }
 }

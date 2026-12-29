@@ -7,24 +7,36 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		C10000000000000000000001 /* ThorMapKit in Frameworks */ = {isa = PBXBuildFile; productRef = C10000000000000000000003 /* ThorMapKit */; };
-		C20000000000000000000001 /* YandexMapsMobileFull in Frameworks */ = {isa = PBXBuildFile; productRef = C20000000000000000000003 /* YandexMapsMobileFull */; };
 		A20000000000000000000001 /* ChangingFrames.h264 in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* ChangingFrames.h264 */; };
 		A20000000000000000000002 /* ChangingFrames.fixture.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* ChangingFrames.fixture.json */; };
+		C10000000000000000000001 /* ThorMapKit in Frameworks */ = {isa = PBXBuildFile; productRef = C10000000000000000000003 /* ThorMapKit */; };
+		C20000000000000000000001 /* YandexMapsMobileFull in Frameworks */ = {isa = PBXBuildFile; productRef = C20000000000000000000003 /* YandexMapsMobileFull */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		B10000000000000000000001 = {isa = PBXContainerItemProxy; containerPortal = A10000000000000000000009; proxyType = 1; remoteGlobalIDString = A10000000000000000000006; remoteInfo = SnatchDash; };
-		B20000000000000000000001 = {isa = PBXContainerItemProxy; containerPortal = A10000000000000000000009; proxyType = 1; remoteGlobalIDString = A10000000000000000000006; remoteInfo = SnatchDash; };
+		B10000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000009 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000006;
+			remoteInfo = SnatchDash;
+		};
+		B20000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000009 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000006;
+			remoteInfo = SnatchDash;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		C20000000000000000000004 /* MapKit.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MapKit.xcconfig; sourceTree = "<group>"; };
 		A10000000000000000000001 /* SnatchDash.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SnatchDash.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		B10000000000000000000002 /* SnatchDashTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SnatchDashTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		B20000000000000000000002 /* SnatchDashUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SnatchDashUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000003 /* ChangingFrames.h264 */ = {isa = PBXFileReference; lastKnownFileType = file; name = ChangingFrames.h264; path = SnatchDashTests/Video/ChangingFrames.h264; sourceTree = SOURCE_ROOT; };
 		A20000000000000000000004 /* ChangingFrames.fixture.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = ChangingFrames.fixture.json; path = SnatchDashTests/Video/ChangingFrames.fixture.json; sourceTree = SOURCE_ROOT; };
+		B10000000000000000000002 /* SnatchDashTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SnatchDashTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20000000000000000000002 /* SnatchDashUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SnatchDashUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C20000000000000000000004 /* MapKit.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MapKit.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -33,8 +45,16 @@
 			path = SnatchDash;
 			sourceTree = "<group>";
 		};
-		B10000000000000000000003 /* SnatchDashTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = SnatchDashTests; sourceTree = "<group>"; };
-		B20000000000000000000003 /* SnatchDashUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = SnatchDashUITests; sourceTree = "<group>"; };
+		B10000000000000000000003 /* SnatchDashTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = SnatchDashTests;
+			sourceTree = "<group>";
+		};
+		B20000000000000000000003 /* SnatchDashUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = SnatchDashUITests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -47,8 +67,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		B10000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		B20000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B10000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B20000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -104,26 +136,44 @@
 		};
 		B10000000000000000000005 /* SnatchDashTests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = B10000000000000000000006;
-			buildPhases = (B10000000000000000000007, B10000000000000000000004, B10000000000000000000008);
-			buildRules = ();
-			dependencies = (B10000000000000000000009);
-			fileSystemSynchronizedGroups = (B10000000000000000000003);
+			buildConfigurationList = B10000000000000000000006 /* Build configuration list for PBXNativeTarget "SnatchDashTests" */;
+			buildPhases = (
+				B10000000000000000000007 /* Sources */,
+				B10000000000000000000004 /* Frameworks */,
+				B10000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B10000000000000000000009 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B10000000000000000000003 /* SnatchDashTests */,
+			);
 			name = SnatchDashTests;
 			productName = SnatchDashTests;
-			productReference = B10000000000000000000002;
+			productReference = B10000000000000000000002 /* SnatchDashTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
 		B20000000000000000000005 /* SnatchDashUITests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = B20000000000000000000006;
-			buildPhases = (B20000000000000000000007, B20000000000000000000004, B20000000000000000000008);
-			buildRules = ();
-			dependencies = (B20000000000000000000009);
-			fileSystemSynchronizedGroups = (B20000000000000000000003);
+			buildConfigurationList = B20000000000000000000006 /* Build configuration list for PBXNativeTarget "SnatchDashUITests" */;
+			buildPhases = (
+				B20000000000000000000007 /* Sources */,
+				B20000000000000000000004 /* Frameworks */,
+				B20000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B20000000000000000000009 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B20000000000000000000003 /* SnatchDashUITests */,
+			);
 			name = SnatchDashUITests;
 			productName = SnatchDashUITests;
-			productReference = B20000000000000000000002;
+			productReference = B20000000000000000000002 /* SnatchDashUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
 /* End PBXNativeTarget section */
@@ -139,13 +189,25 @@
 					A10000000000000000000006 = {
 						CreatedOnToolsVersion = 16.0;
 						SystemCapabilities = {
-							com.apple.HotspotConfiguration = {enabled = 1; };
-							com.apple.AccessWiFi = {enabled = 1; };
-							com.apple.Multicast = {enabled = 1; };
+							com.apple.AccessWiFi = {
+								enabled = 1;
+							};
+							com.apple.HotspotConfiguration = {
+								enabled = 1;
+							};
+							com.apple.Multicast = {
+								enabled = 1;
+							};
 						};
 					};
-					B10000000000000000000005 = {CreatedOnToolsVersion = 27.2; TestTargetID = A10000000000000000000006; };
-					B20000000000000000000005 = {CreatedOnToolsVersion = 27.2; TestTargetID = A10000000000000000000006; };
+					B10000000000000000000005 = {
+						CreatedOnToolsVersion = 27.2;
+						TestTargetID = A10000000000000000000006;
+					};
+					B20000000000000000000005 = {
+						CreatedOnToolsVersion = 27.2;
+						TestTargetID = A10000000000000000000006;
+					};
 				};
 			};
 			buildConfigurationList = A1000000000000000000000B /* Build configuration list for PBXProject "SnatchDash" */;
@@ -159,7 +221,7 @@
 			mainGroup = A10000000000000000000004;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				C10000000000000000000002 /* XCLocalSwiftPackageReference "ThorMapKit" */,
+				C10000000000000000000002 /* XCLocalSwiftPackageReference ".build/thormap/2ce337c/ThorMapKit" */,
 				C20000000000000000000002 /* XCRemoteSwiftPackageReference "mapkit-ios" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -184,8 +246,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		B10000000000000000000008 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		B20000000000000000000008 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B10000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B20000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -196,41 +270,33 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		B10000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		B20000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B10000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B20000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
-/* Begin XCLocalSwiftPackageReference section */
-		C10000000000000000000002 /* XCLocalSwiftPackageReference "ThorMapKit" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = ".build/thormap/2ce337c/ThorMapKit";
-		};
-/* End XCLocalSwiftPackageReference section */
-
-/* Begin XCRemoteSwiftPackageReference section */
-		C20000000000000000000002 /* XCRemoteSwiftPackageReference "mapkit-ios" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/yandex/mapkit-ios";
-			requirement = {kind = exactVersion; version = 4.47.0; };
-		};
-/* End XCRemoteSwiftPackageReference section */
-
-/* Begin XCSwiftPackageProductDependency section */
-		C10000000000000000000003 /* ThorMapKit */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = C10000000000000000000002 /* XCLocalSwiftPackageReference "ThorMapKit" */;
-			productName = ThorMapKit;
-		};
-		C20000000000000000000003 /* YandexMapsMobileFull */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = C20000000000000000000002 /* XCRemoteSwiftPackageReference "mapkit-ios" */;
-			productName = YandexMapsMobileFull;
-		};
-/* End XCSwiftPackageProductDependency section */
-
 /* Begin PBXTargetDependency section */
-		B10000000000000000000009 = {isa = PBXTargetDependency; target = A10000000000000000000006; targetProxy = B10000000000000000000001; };
-		B20000000000000000000009 = {isa = PBXTargetDependency; target = A10000000000000000000006; targetProxy = B20000000000000000000001; };
+		B10000000000000000000009 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000006 /* SnatchDash */;
+			targetProxy = B10000000000000000000001 /* PBXContainerItemProxy */;
+		};
+		B20000000000000000000009 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000006 /* SnatchDash */;
+			targetProxy = B20000000000000000000001 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -272,16 +338,16 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = C20000000000000000000004 /* MapKit.xcconfig */;
 			buildSettings = {
-				CODE_SIGN_STYLE = Automatic;
 				CODE_SIGN_ENTITLEMENTS = SnatchDash/SnatchDash.entitlements;
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "SnatchDash-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Snatch Dash";
-				INFOPLIST_FILE = SnatchDash-Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа положения на карте приборки, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Подключение к дэшу мотоцикла: управление, обложки и передача изображения по Wi-Fi.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа положения на карте приборки, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -307,8 +373,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = C20000000000000000000004 /* MapKit.xcconfig */;
 			buildSettings = {
-				CODE_SIGN_STYLE = Automatic;
 				CODE_SIGN_ENTITLEMENTS = SnatchDash/SnatchDash.entitlements;
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				EXCLUDED_SOURCE_FILE_NAMES = (
@@ -317,11 +383,11 @@
 					ChangingFrames.fixture.json,
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "SnatchDash-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Snatch Dash";
-				INFOPLIST_FILE = SnatchDash-Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.navigation";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа положения на карте приборки, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Подключение к дэшу мотоцикла: управление, обложки и передача изображения по Wi-Fi.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Во время поездки Snatch Dash использует геопозицию для показа положения на карте приборки, в том числе при заблокированном iPhone.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -422,9 +488,56 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		B10000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (B1000000000000000000000A, B1000000000000000000000B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		B20000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (B2000000000000000000000A, B2000000000000000000000B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		B10000000000000000000006 /* Build configuration list for PBXNativeTarget "SnatchDashTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B1000000000000000000000A /* Debug */,
+				B1000000000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B20000000000000000000006 /* Build configuration list for PBXNativeTarget "SnatchDashUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B2000000000000000000000A /* Debug */,
+				B2000000000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C10000000000000000000002 /* XCLocalSwiftPackageReference ".build/thormap/2ce337c/ThorMapKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .build/thormap/2ce337c/ThorMapKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C20000000000000000000002 /* XCRemoteSwiftPackageReference "mapkit-ios" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/yandex/mapkit-ios";
+			requirement = {
+				kind = exactVersion;
+				version = 4.47.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C10000000000000000000003 /* ThorMapKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C10000000000000000000002 /* XCLocalSwiftPackageReference ".build/thormap/2ce337c/ThorMapKit" */;
+			productName = ThorMapKit;
+		};
+		C20000000000000000000003 /* YandexMapsMobileFull */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C20000000000000000000002 /* XCRemoteSwiftPackageReference "mapkit-ios" */;
+			productName = YandexMapsMobileFull;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A10000000000000000000009 /* Project object */;
 }

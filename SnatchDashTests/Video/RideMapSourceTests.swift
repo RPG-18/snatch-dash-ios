@@ -85,6 +85,70 @@ import os
         try await schedule.stop()
     }
 
+    @Test func downloadedMapRendersAndUpdatesBetweenReaders() async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try MapTestFiles.archive()
+        let replacement = try MapTestFiles.archive("next version")
+        let fixture = MapPackManagerTests.Scenario(root: root, packs: ["north": original])
+        try await fixture.install("north", bytes: original)
+        try await verifyDownloadedMapAndQueueReplacement(fixture, replacement: replacement)
+        let installed = try await mapTestWait(await fixture.manager.updates()) { snapshot in
+            snapshot.operations.last?.phase == .complete
+        }
+        #expect(installed.inventory.first?.size == Int64(replacement.count))
+        #expect(try Data(contentsOf: fixture.store.file(named: "north.pmtiles")) == replacement)
+        try await verifyDownload(fixture, expected: .map)
+        let removal = try await fixture.manager.remove("north")
+        _ = try await fixture.wait(removal, .complete)
+        try await verifyDownload(fixture, expected: .navigationOnly)
+    }
+
+    private func verifyDownloadedMapAndQueueReplacement(
+        _ fixture: MapPackManagerTests.Scenario, replacement: Data
+    ) async throws {
+        let map = try await RideMapSource.open(
+            directory: fixture.store.maps, access: fixture.access, packStore: fixture.store)
+        #expect(try await renderDownloadedMap(map, expected: .map) == .map)
+        await fixture.catalog.set(generation: "replacement", packs: ["north": replacement])
+        _ = try await fixture.manager.refreshCatalog(allowsCellular: false)
+        let update = try await fixture.manager.install("north", allowsCellular: false)
+        let request = try await mapTestWait(fixture.transfer.requests) { _ in true }
+        try fixture.transfer.finish(request, bytes: replacement)
+        _ = try await fixture.wait(update, .waitingForReaders)
+        #expect(try Data(contentsOf: fixture.store.file(named: "north.pmtiles")) != replacement)
+        #expect(try await renderDownloadedMap(map, expected: .map) == .map)
+    }
+
+    private func verifyDownload(_ fixture: MapPackManagerTests.Scenario, expected: FrameKind) async throws {
+        let map = try await RideMapSource.open(
+            directory: fixture.store.maps, access: fixture.access, packStore: fixture.store)
+        #expect(try await renderDownloadedMap(map, expected: expected) == expected)
+    }
+
+    private func renderDownloadedMap(_ map: RideMapSource, expected: FrameKind) async throws -> FrameKind {
+        let navigation = RideNavigation()
+        await navigation.start()
+        let timing = DashTiming.continuous
+        await navigation.receive(
+            .measurement(
+                RideLocationSample(
+                    coordinate: CLLocationCoordinate2D(latitude: -0.00549, longitude: 0.00549), horizontalAccuracy: 5,
+                    speed: nil, speedAccuracy: nil, course: nil, courseAccuracy: nil, measuredAt: timing.now()),
+                reducedAccuracy: false))
+        let schedule = try #require(map.source(for: RideFrameSource(navigation: navigation)).schedule)
+        try schedule.start()
+        do {
+            let frame = try await select(
+                expected, map: map, schedule: schedule, buffer: makePaddedBuffer(), timing: timing)
+            try await schedule.stop()
+            return frame.kind
+        } catch {
+            try await schedule.stop()
+            throw error
+        }
+    }
+
     @Test func mapReturnsAfterReenteringCoverageInSameStream() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -626,18 +690,7 @@ import os
         return result
     }
 
-    private func northPack() throws -> Data {
-        // Generated single-tile vector fixture from ThorMapKit's SDK acceptance samples (no real map data).
-        try #require(
-            Data(
-                base64Encoded: """
-                    UE1UaWxlcwPAAAAAAAAAAAkAAAAAAAAAfwAAAAAAAAAUAAAAAAAAAMkAAAAAAAAAAAAAAAAAAADJ
-                    AAAAAAAAAB4AAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQECAQoPAC62lAAXW8oA0klr
-                    AOmkNQ8AAAAAAAAAAHsidmVjdG9yX2xheWVycyI6W119AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-                    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAdWq1aoDAR4BH4sIAAAAAAAC/5Pi4GJM1GhwqGACACDdW/kK
-                    AAAA
-                    """, options: .ignoreUnknownCharacters))
-    }
+    private func northPack() throws -> Data { try MapTestFiles.archive() }
 }
 
 #if DEBUG
