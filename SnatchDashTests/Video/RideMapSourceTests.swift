@@ -85,6 +85,46 @@ import os
         try await schedule.stop()
     }
 
+    @Test func mapReturnsAfterReenteringCoverageInSameStream() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try northPack().write(to: directory.appending(path: "north.pmtiles"))
+
+        let navigation = RideNavigation()
+        await navigation.start()
+        let map = try await RideMapSource.open(directory: directory)
+        let ride = RideFrameSource(navigation: navigation)
+        let schedule = try #require(map.source(for: ride).schedule)
+        let buffer = try makePaddedBuffer()
+        let timing = DashTiming.continuous
+        let covered = CLLocationCoordinate2D(latitude: -0.00549, longitude: 0.00549)
+        let outside = CLLocationCoordinate2D(latitude: 45, longitude: 45)
+        let legs: [(CLLocationCoordinate2D, FrameKind)] = [
+            (covered, .map), (outside, .navigationOnly), (covered, .map),
+        ]
+
+        try schedule.start()
+        do {
+            for (coordinate, expected) in legs {
+                await navigation.receive(
+                    .measurement(
+                        RideLocationSample(
+                            coordinate: coordinate, horizontalAccuracy: 5,
+                            speed: nil, speedAccuracy: nil, course: nil, courseAccuracy: nil, measuredAt: timing.now()),
+                        reducedAccuracy: false))
+                let frame = try await select(expected, map: map, schedule: schedule, buffer: buffer, timing: timing)
+                #expect(frame.riderState == .available)
+                #expect(frame.guidance == .freeRide)
+            }
+        } catch {
+            try await schedule.stop()
+            throw error
+        }
+        try await schedule.stop()
+        await navigation.stop()
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func videoToolboxPreservesMapAndReserveRaster(hasMap: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
