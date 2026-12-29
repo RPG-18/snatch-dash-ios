@@ -34,9 +34,7 @@ struct MapManifest: Decodable, Sendable {
                 })
             else { return false }
             let components = path.split(separator: "/", omittingEmptySubsequences: false)
-            guard let last = components.last, last.hasSuffix(".pmtiles"),
-                MapManifest.isIdentifier(last.dropLast(".pmtiles".count))
-            else { return false }
+            guard let last = components.last, last == fileName else { return false }
             return components.dropLast().allSatisfy(MapManifest.isIdentifier)
         }
     }

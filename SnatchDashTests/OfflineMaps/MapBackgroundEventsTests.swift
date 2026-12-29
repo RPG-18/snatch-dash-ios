@@ -16,9 +16,11 @@ struct MapBackgroundEventsTests {
         deliveries.fail("wifi", id: old)
         deliveries.fail("wifi", id: old)
         #expect(calls == ["old"])
-        deliveries.finish("cellular")
+        let cellular = deliveries.batches.emit("cellular")
+        deliveries.finish(cellular)
         #expect(calls == ["old", "cellular"])
-        deliveries.finish("wifi")
+        let wifi = deliveries.batches.emit("wifi")
+        deliveries.finish(wifi)
         #expect(calls == ["old", "cellular", "new"])
     }
 
@@ -27,27 +29,69 @@ struct MapBackgroundEventsTests {
         var calls: [Int] = []
         let old = try #require(deliveries.register("wifi") { calls.append(1) })
         _ = deliveries.register("wifi") { calls.append(2) }
-        deliveries.finish("wifi")
+        let first = deliveries.batches.emit("wifi")
+        deliveries.finish(first)
         #expect(calls == [1, 2])
 
         _ = deliveries.register("wifi") { calls.append(3) }
         deliveries.fail("wifi", id: old)
         #expect(calls == [1, 2])
-        deliveries.finish("wifi")
+        let second = deliveries.batches.emit("wifi")
+        deliveries.finish(second)
         #expect(calls == [1, 2, 3])
     }
 
     @Test func earlyBarrierIsConsumedExactlyOnceForItsSession() {
         let deliveries = MapBackgroundDeliveries()
         var calls: [Int] = []
-        deliveries.finish("wifi")
+        let early = deliveries.batches.emit("wifi")
+        #expect(deliveries.batches.emit("wifi") == early)
+        deliveries.finish(early)
+        #expect(deliveries.batches.emit("wifi") == early)
         #expect(deliveries.register("cellular") { calls.append(1) } != nil)
         #expect(deliveries.register("wifi") { calls.append(2) } == nil)
         #expect(deliveries.register("wifi") { calls.append(3) } != nil)
         #expect(calls == [2])
-        deliveries.finish("wifi")
+        let wifi = deliveries.batches.emit("wifi")
+        deliveries.finish(wifi)
         #expect(calls == [2, 3])
-        deliveries.finish("cellular")
+        let cellular = deliveries.batches.emit("cellular")
+        deliveries.finish(cellular)
         #expect(calls == [2, 3, 1])
+    }
+
+    @Test(arguments: [false, true])
+    func failedRegistrationCannotLendItsBarrierToTheNextBatch(_ emitBeforeFailure: Bool) throws {
+        let deliveries = MapBackgroundDeliveries()
+        var calls: [Int] = []
+        let id = try #require(deliveries.register("wifi") { calls.append(1) })
+        let emitted = emitBeforeFailure ? deliveries.batches.emit("wifi") : nil
+        deliveries.fail("wifi", id: id)
+        let old = emitted ?? deliveries.batches.emit("wifi")
+
+        if !emitBeforeFailure { deliveries.finish(old) }
+        #expect(deliveries.register("wifi") { calls.append(2) } != nil)
+        if emitBeforeFailure { deliveries.finish(old) }
+        #expect(calls == [1])
+
+        let next = deliveries.batches.emit("wifi")
+        deliveries.finish(next)
+        deliveries.fail("wifi", id: id)
+        #expect(calls == [1, 2])
+    }
+
+    @Test func registrationCanJoinAnEmittedButUnprocessedEarlyBarrier() {
+        let deliveries = MapBackgroundDeliveries()
+        var calls: [Int] = []
+        let early = deliveries.batches.emit("wifi")
+        #expect(deliveries.register("wifi") { calls.append(1) } != nil)
+        #expect(deliveries.register("wifi") { calls.append(2) } != nil)
+        #expect(calls.isEmpty)
+
+        deliveries.finish(early)
+        #expect(calls == [1])
+        let next = deliveries.batches.emit("wifi")
+        deliveries.finish(next)
+        #expect(calls == [1, 2])
     }
 }

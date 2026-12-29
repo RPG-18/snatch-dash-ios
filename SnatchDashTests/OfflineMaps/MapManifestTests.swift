@@ -75,7 +75,14 @@ struct MapManifestTests {
 
     @Test func rejectsFilenameCollisionsAcrossCountries() {
         #expect(throws: MapManifest.Invalid.malformed) {
-            try MapManifest.parse(Self.index(regions: Self.entry(code: "BY")))
+            try MapManifest.parse(Self.index(regions: Self.entry(code: "BY", path: "ru/BY.pmtiles")))
+        }
+    }
+
+    @Test(arguments: ["ru/other.pmtiles", "ru/RU-MOS-MOW.pmtiles"])
+    func rejectsArchiveNamesThatDoNotExactlyMatchTheCode(_ path: String) {
+        #expect(throws: MapManifest.Invalid.malformed) {
+            try MapManifest.parse(Self.index(regions: Self.entry(path: path)))
         }
     }
 
@@ -85,7 +92,7 @@ struct MapManifestTests {
     ])
     func rejectsPathOutsideServerBase(_ path: String) {
         #expect(throws: MapManifest.Invalid.malformed) {
-            try MapManifest.parse(Self.index(regions: Self.entry(path: path)))
+            try MapManifest.parse(Self.index(regions: Self.entry(code: "test", path: path)))
         }
     }
 }

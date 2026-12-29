@@ -15,7 +15,7 @@ actor MapPackManager {
     let capacity: @Sendable (Int64) throws -> Void
     let verifyArchive: @Sendable (MapManifest.Region, URL) async throws -> MapFileIdentity
     let saveJournal: @Sendable (MapPackJournal) throws -> Void
-    let finishBackground: @Sendable (String) async -> Void
+    let finishBackground: @Sendable (MapBackgroundBarrier) async -> Void
     var journal = MapPackJournal()
     var inventory: [MapPackInventory] = []
     var storageError: MapPackFailure?
@@ -25,6 +25,7 @@ actor MapPackManager {
     var reconciliation: Task<Void, any Error>?
     var eventReader: Task<Void, Never>?
     var connectivityJob: Task<Void, Never>?
+    var pendingCompletion: (attempt: UUID, result: Result<URL, MapTransfer.Failure>)?
 
     init(
         root: URL, maps: URL, access: MapAccess = .shared, base: URL = MapManifest.server,
@@ -33,7 +34,7 @@ actor MapPackManager {
         verifyArchive: @escaping @Sendable (MapManifest.Region, URL) async throws -> MapFileIdentity = MapPackStore
             .verifyInBackground,
         saveJournal: (@Sendable (MapPackJournal) throws -> Void)? = nil,
-        finishBackground: @escaping @Sendable (String) async -> Void = { _ in }
+        finishBackground: @escaping @Sendable (MapBackgroundBarrier) async -> Void = { _ in }
     ) {
         let store = MapPackStore(root: root, maps: maps)
         self.store = store
@@ -67,6 +68,7 @@ actor MapPackManager {
                 defer { withExtendedLifetime(lease) {} }
                 if journal.commit != nil { try resolvePendingCommit() }
             }
+            try persistPendingCompletion()
             if storageError != nil { try refreshInventory() }
         } else {
             let task = Task { try await self.restore() }
@@ -210,7 +212,7 @@ actor MapPackManager {
     func refreshInventory() throws {
         do {
             inventory = try store.inventory(journal.records)
-            if storageError != nil, journal.commit == nil {
+            if storageError != nil, journal.commit == nil, pendingCompletion == nil {
                 storageError = nil
                 notify()
             }

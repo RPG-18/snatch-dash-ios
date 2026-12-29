@@ -62,14 +62,25 @@ extension MapPackManager {
         var next = journal
         next.commit = intent
         try persist(next)
-        try store.changeFile(intent, stage: source)
+        let phase: MapPackOperation.Phase
+        do {
+            try store.changeFile(intent, stage: source)
+            phase = .complete
+        } catch MapPackFailure.changedOnDisk where op.command == .remove {
+            phase = .failed(.changedOnDisk)
+        }
         next.commit = nil
         next.records[op.code] = new
         if let index = next.operations.firstIndex(where: { $0.id == op.id }) {
-            next.operations[index].phase = .complete
+            next.operations[index].phase = phase
             next.operations[index].verifiedIdentity = nil
         }
-        try persist(next)
+        do {
+            try persist(next)
+        } catch  where phase == .failed(.changedOnDisk) {
+            // The archive was not deleted. Keep the durable intent; do not infer success from absence here.
+            return
+        }
         try refreshInventory()
         notify()
     }

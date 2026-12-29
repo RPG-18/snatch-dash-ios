@@ -20,7 +20,11 @@ struct MapPackStore: Sendable {
 
     func load() throws -> MapPackJournal {
         do {
-            return try JSONDecoder().decode(MapPackJournal.self, from: Data(contentsOf: journalURL))
+            let journal = try JSONDecoder().decode(MapPackJournal.self, from: Data(contentsOf: journalURL))
+            guard journal.records.allSatisfy({ $0.key == $0.value.region.code }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return journal
         } catch CocoaError.fileReadNoSuchFile {
             return MapPackJournal()
         }
@@ -32,7 +36,7 @@ struct MapPackStore: Sendable {
     }
 
     func inventory(_ records: [String: MapPackRecord]) throws -> [MapPackInventory] {
-        let records = Dictionary(uniqueKeysWithValues: records.values.map { ($0.region.fileName, $0) })
+        let records = try Self.recordsByName(records)
         let files = try FileManager.default.contentsOfDirectory(
             at: maps, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
         var result: [MapPackInventory] = []
@@ -48,18 +52,24 @@ struct MapPackStore: Sendable {
 
     /// Call while holding a ride reader lease. A bad registry never prevents opening the files.
     func rideRecords(in directory: URL) -> [String: MapPackRecord] {
-        guard directory.standardizedFileURL.path == maps.standardizedFileURL.path, let journal = try? load() else {
-            return [:]
+        guard directory.standardizedFileURL.path == maps.standardizedFileURL.path, let journal = try? load(),
+            var records = try? Self.recordsByName(journal.records)
+        else { return [:] }
+        if let code = journal.commit?.code, let record = journal.records[code] {
+            records[record.region.fileName] = nil
         }
-        var records: [String: MapPackRecord] = [:]
-        var pendingName: String?
-        for (code, record) in journal.records {
-            let name = record.region.fileName
-            guard records.updateValue(record, forKey: name) == nil else { return [:] }
-            if code == journal.commit?.code { pendingName = name }
-        }
-        if let pendingName { records[pendingName] = nil }
         return records
+    }
+
+    private static func recordsByName(_ records: [String: MapPackRecord]) throws -> [String: MapPackRecord] {
+        var index: [String: MapPackRecord] = [:]
+        index.reserveCapacity(records.count)
+        for record in records.values {
+            guard index.updateValue(record, forKey: record.region.fileName) == nil else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        return index
     }
 
     static func rideDigest(
@@ -125,20 +135,28 @@ struct MapPackStore: Sendable {
             writingItemAt: target, options: stage == nil ? .forDeleting : .forReplacing, error: &coordinationError
         ) { coordinated in
             outcome = Result {
-                guard try Self.matches(commit.old, at: coordinated) else { throw MapPackFailure.changedOnDisk }
-                if let stage {
-                    guard let verified = commit.new?.identity, try Self.identity(stage) == verified else {
-                        throw MapPackFailure.integrity
-                    }
-                    try Self.publish(stage, to: coordinated, replacing: commit.old != nil)
-                } else {
-                    try FileManager.default.removeItem(at: coordinated)
-                }
+                try Self.applyCoordinatedChange(commit, stage: stage, target: target, coordinated: coordinated)
             }
         }
         if let coordinationError { throw coordinationError }
         guard let outcome else { throw MapPackFailure.changedOnDisk }
         try outcome.get()
+    }
+
+    static func applyCoordinatedChange(
+        _ commit: MapPackJournal.Commit, stage: URL?, target: URL, coordinated: URL
+    ) throws {
+        guard coordinated.standardizedFileURL.path == target.standardizedFileURL.path,
+            try matches(commit.old, at: coordinated)
+        else { throw MapPackFailure.changedOnDisk }
+        if let stage {
+            guard let verified = commit.new?.identity, try identity(stage) == verified else {
+                throw MapPackFailure.integrity
+            }
+            try publish(stage, to: coordinated, replacing: commit.old != nil)
+        } else {
+            try FileManager.default.removeItem(at: coordinated)
+        }
     }
 
     func resolving(_ journal: MapPackJournal) throws -> MapPackJournal {

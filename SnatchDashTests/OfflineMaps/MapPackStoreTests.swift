@@ -104,6 +104,38 @@ struct MapPackStoreTests {
             #expect(digest.count == 32)
         }
         #expect(reads == (mode == .matching ? 0 : 2))
+        if mode == .duplicateName {
+            try await assertDuplicateJournalRecovery(store: store, journal: journal, file: file, bytes: bytes)
+        }
+    }
+
+    private func assertDuplicateJournalRecovery(
+        store: MapPackStore, journal: MapPackJournal, file: URL, bytes: Data
+    ) async throws {
+        let journalURL = store.root.appending(path: "journal.json")
+        let original = try Data(contentsOf: journalURL)
+        #expect {
+            try store.inventory(journal.records)
+        } throws: { ($0 as? CocoaError)?.code == .fileReadCorruptFile }
+        let manager = MapPackManager(
+            root: store.root, maps: store.maps, transfer: MapTestTransfer(staging: store.staging))
+        await #expect {
+            try await manager.start()
+        } throws: { ($0 as? CocoaError)?.code == .fileReadCorruptFile }
+        let failed = await manager.snapshot()
+        #expect(failed.storageError == .storage(CocoaError.fileReadCorruptFile.rawValue))
+        #expect(failed.inventory.isEmpty)
+        #expect(try Data(contentsOf: journalURL) == original)
+        #expect(try Data(contentsOf: file) == bytes)
+
+        var corrected = journal
+        corrected.records["alias"] = nil
+        try store.save(corrected)
+        try await manager.start()
+        let recovered = await manager.snapshot()
+        let record = try #require(corrected.records["north"])
+        #expect(recovered.storageError == nil)
+        #expect(recovered.inventory.map(\.origin) == [.managed(record)])
     }
 
     @Test func unreadableDirectoryIsNotReportedAsAnEmptyInventory() throws {
@@ -115,6 +147,27 @@ struct MapPackStoreTests {
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: store.maps.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.maps.path) }
         #expect(throws: (any Error).self) { try store.inventory([:]) }
+    }
+
+    @Test(arguments: [false, true])
+    func coordinatedRemovalRejectsMovedArchive(_ sameName: Bool) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try MapTestFiles.archive()
+        let scenario = MapPackManagerTests.Scenario(root: root, packs: ["north": bytes])
+        try await scenario.install("north", bytes: bytes)
+        let store = scenario.store
+        let record = try #require(try store.load().records["north"])
+        let original = store.file(named: record.region.fileName)
+        let moved = sameName ? root.appending(path: record.region.fileName) : store.file(named: "renamed.pmtiles")
+        try FileManager.default.moveItem(at: original, to: moved)
+        #expect(try MapPackStore.identity(moved) == record.identity)
+
+        let intent = MapPackJournal.Commit(operation: UUID(), code: "north", old: record, new: nil)
+        #expect(throws: MapPackFailure.changedOnDisk) {
+            try MapPackStore.applyCoordinatedChange(intent, stage: nil, target: original, coordinated: moved)
+        }
+        #expect(try Data(contentsOf: moved) == bytes)
     }
 
     @Test func alreadyRemovedArchiveIsNotDeletedAgainAfterRestart() async throws {

@@ -67,10 +67,66 @@ struct MapTransferTests {
         try Data("replacement".utf8).write(to: fixture.temporary)
         let response = try Self.response()
 
-        #expect(throws: MapTransfer.Failure.staging(code: Int(EEXIST))) {
-            try fixture.accept(response)
-        }
+        #expect(try fixture.accept(response) == fixture.staged)
         #expect(try Data(contentsOf: fixture.staged) == Self.payload)
+        #expect(try Data(contentsOf: fixture.temporary) == Data("replacement".utf8))
+        #expect(throws: MapTransfer.Failure.httpStatus(503)) { try fixture.accept(Self.response(503)) }
+    }
+
+    @Test(arguments: [false, true])
+    func duplicateStageRejectsDirectoriesAndSymlinks(_ symlink: Bool) throws {
+        let fixture = Staging()
+        defer { fixture.cleanup() }
+        try fixture.prepare()
+        let files = FileManager.default
+        try files.createDirectory(at: fixture.directory, withIntermediateDirectories: false)
+        if symlink {
+            try files.createSymbolicLink(at: fixture.staged, withDestinationURL: fixture.temporary)
+        } else {
+            try files.createDirectory(at: fixture.staged, withIntermediateDirectories: false)
+        }
+        #expect(throws: MapTransfer.Failure.staging(code: Int(EEXIST))) {
+            try fixture.accept(Self.response())
+        }
+        #expect(try Data(contentsOf: fixture.temporary) == Self.payload)
+    }
+
+    enum ReassociatedCompletion: CaseIterable, Sendable { case staged, missing, cancelled, invalidSource }
+
+    @Test(arguments: ReassociatedCompletion.allCases)
+    func reassociatedCompletionChecksExistingStage(_ kind: ReassociatedCompletion) async throws {
+        let fixture = Staging()
+        defer { fixture.cleanup() }
+        try fixture.prepare()
+        if kind != .missing { _ = try fixture.accept(Self.response()) }
+
+        let (events, sink) = AsyncStream.makeStream(of: MapTransfer.Event.self)
+        defer { sink.finish() }
+        let delegate = MapTransfer.Delegate(
+            stagingDirectory: fixture.directory, baseURL: MapManifest.server, allowsCellularAccess: false, sink: sink)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let task = session.downloadTask(with: Self.mapURL)
+        task.taskDescription = fixture.attemptID.uuidString + (kind == .invalidSource ? ":" : "")
+        if kind == .cancelled {
+            task.cancel()
+        } else {
+            delegate.urlSession(session, task: task, didCompleteWithError: nil)
+        }
+        let event = try await mapTestWait(events) { _ in true }
+        guard case .completed(let attempt, let result) = event else {
+            Issue.record("Expected completion for the reassociated task")
+            return
+        }
+        #expect(attempt == fixture.attemptID)
+        switch kind {
+        case .staged:
+            #expect(try result.get() == fixture.staged)
+            #expect(try Data(contentsOf: fixture.staged) == Self.payload)
+        case .missing: #expect(throws: MapTransfer.Failure.invalidResponse) { try result.get() }
+        case .cancelled: #expect(throws: MapTransfer.Failure.cancelled) { try result.get() }
+        case .invalidSource: #expect(throws: MapTransfer.Failure.resumeConflict) { try result.get() }
+        }
     }
 
     @Test(arguments: [204, 206, 404, 416, 503])
@@ -271,8 +327,12 @@ struct MapTransferTests {
     @Test func emitsCumulativeByteProgressAndTerminalOutcomeBeforeBackgroundFinish() async throws {
         let fixture = Staging()
         let (events, sink) = AsyncStream.makeStream(of: MapTransfer.Event.self)
+        let batches = MapBackgroundBatches()
+        let identifier = try #require(MapTransfer.configuration(allowsCellularAccess: false).identifier)
+        let first = try #require(batches.register(identifier))
         let delegate = MapTransfer.Delegate(
-            stagingDirectory: fixture.directory, baseURL: MapManifest.server, allowsCellularAccess: false, sink: sink
+            stagingDirectory: fixture.directory, baseURL: MapManifest.server, allowsCellularAccess: false, sink: sink,
+            batches: batches
         )
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
@@ -288,13 +348,14 @@ struct MapTransferTests {
         )
         delegate.urlSession(session, task: task, didCompleteWithError: URLError(.notConnectedToInternet))
         delegate.urlSessionDidFinishEvents(forBackgroundURLSession: session)
+        let second = try #require(batches.register(identifier))
         sink.finish()
 
         var iterator = events.makeAsyncIterator()
         guard case .progress(let firstID, let firstReceived, let firstExpected) = await iterator.next(),
             case .progress(let secondID, let secondReceived, let secondExpected) = await iterator.next(),
             case .completed(let finishedID, .failure(.interrupted(let errorCode, nil))) = await iterator.next(),
-            case .backgroundEventsFinished(let identifier) = await iterator.next()
+            case .backgroundEventsFinished(let barrier) = await iterator.next()
         else {
             Issue.record("Expected two byte counts, an interruption, then the background event barrier")
             return
@@ -303,6 +364,7 @@ struct MapTransferTests {
         #expect(firstReceived == 40 && firstExpected == 100)
         #expect(secondReceived == 50 && secondExpected == nil)
         #expect(errorCode == URLError.notConnectedToInternet.rawValue)
-        #expect(MapTransfer.ownsSession(identifier: identifier))
+        #expect(barrier == first)
+        #expect(barrier != second)
     }
 }

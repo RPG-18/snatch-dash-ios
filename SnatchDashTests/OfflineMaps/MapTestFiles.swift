@@ -105,6 +105,10 @@ final class MapTestTransfer: MapTransferring {
         send(request, result: .success(stage))
     }
 
+    func finishBackground(_ barrier: MapBackgroundBarrier) {
+        sendEvent.yield(.backgroundEventsFinished(barrier))
+    }
+
     func send(_ request: Request, result: Result<URL, MapTransfer.Failure>) {
         _ = active.withLock { $0.insert(request.attempt) }
         sendEvent.yield(.completed(attemptID: request.attempt, result: result))

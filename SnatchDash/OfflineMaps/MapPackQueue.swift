@@ -83,7 +83,7 @@ extension MapPackManager {
     }
 
     func drive() {
-        guard storageError == nil, journal.commit == nil else { return }
+        guard storageError == nil, journal.commit == nil, pendingCompletion == nil else { return }
         for op in journal.operations where jobs[op.id] == nil {
             switch op.phase {
             case .verifying, .waitingForReaders, .retrying:
@@ -171,7 +171,7 @@ extension MapPackManager {
     }
 
     private func updateConnectivity(attempt: UUID, available: Bool) {
-        guard let index = transferIndex(attempt) else { return }
+        guard pendingCompletion?.attempt != attempt, let index = transferIndex(attempt) else { return }
         let phase: MapPackOperation.Phase = available ? .transferring : .waitingForNetwork
         guard journal.operations[index].phase != phase else { return }
         journal.operations[index].phase = phase
@@ -181,43 +181,61 @@ extension MapPackManager {
     private func receive(_ event: MapTransfer.Event) async {
         switch event {
         case .progress(let attempt, let received, _):
-            guard let index = transferIndex(attempt) else { return }
+            guard pendingCompletion?.attempt != attempt, let index = transferIndex(attempt) else { return }
             if received > journal.operations[index].receivedBytes {
                 journal.operations[index].phase = .transferring
             }
             journal.operations[index].receivedBytes = received
             notify()
         case .completed(let attempt, let result):
-            transfer.acknowledgeCompletion(attemptID: attempt)
-            guard let index = transferIndex(attempt) else {
-                if !journal.operations.contains(where: { $0.attemptID == attempt && !$0.phase.isTerminal }) {
-                    discard(attempt)
-                }
+            guard pendingCompletion?.attempt != attempt else { return }
+            guard transferIndex(attempt) != nil else {
+                acknowledgeLateCompletion(attempt)
                 return
             }
-            let op = journal.operations[index]
             stopConnectivity()
+            pendingCompletion = (attempt, result)
             do {
-                switch result {
-                case .success:
-                    try transition(op.id) { $0.phase = .verifying }
-                case .failure(.resumeConflict):
-                    try prepareRetry(op.id, reason: .resumeConflict)
-                case .failure(.interrupted(_, let data?)) where !op.resumed:
-                    try transition(op.id) {
-                        $0.resumeData = data
-                        $0.phase = .queued
-                    }
-                case .failure(let failure):
-                    fail(op.id, Self.failure(failure))
-                }
+                try persistPendingCompletion()
             } catch {
-                fail(op.id, error)
+                return
             }
             drive()
-        case .backgroundEventsFinished(let identifier):
-            await finishBackground(identifier)
+        case .backgroundEventsFinished(let barrier):
+            await finishBackground(barrier)
         }
+    }
+
+    private func acknowledgeLateCompletion(_ attempt: UUID) {
+        transfer.acknowledgeCompletion(attemptID: attempt)
+        if !journal.operations.contains(where: { $0.attemptID == attempt && !$0.phase.isTerminal }) {
+            discard(attempt)
+        }
+    }
+
+    func persistPendingCompletion() throws {
+        guard let (attempt, result) = pendingCompletion else { return }
+        guard let index = transferIndex(attempt) else {
+            pendingCompletion = nil
+            acknowledgeLateCompletion(attempt)
+            return
+        }
+        let op = journal.operations[index]
+        switch result {
+        case .success:
+            try transition(op.id) { $0.phase = .verifying }
+        case .failure(.resumeConflict):
+            try prepareRetry(op.id, reason: .resumeConflict)
+        case .failure(.interrupted(_, let data?)) where !op.resumed:
+            try transition(op.id) {
+                $0.resumeData = data
+                $0.phase = .queued
+            }
+        case .failure(let failure):
+            try recordFailure(op.id, Self.failure(failure))
+        }
+        pendingCompletion = nil
+        transfer.acknowledgeCompletion(attemptID: attempt)
     }
 
     private func verify(_ op: MapPackOperation) async {
@@ -287,17 +305,21 @@ extension MapPackManager {
     }
 
     func fail(_ id: UUID, _ error: any Error) {
-        guard let op = operation(id), !op.phase.isTerminal else { return }
         do {
-            try transition(id) {
-                $0.phase = .failed(MapPackFailure(error))
-                $0.verifiedIdentity = nil
-                $0.resumeData = nil
-            }
-            if let attempt = op.attemptID { discard(attempt) }
+            try recordFailure(id, error)
         } catch {
             // persist publishes the storage error. Do not remove files the journal still owns.
         }
+    }
+
+    private func recordFailure(_ id: UUID, _ error: any Error) throws {
+        guard let op = operation(id), !op.phase.isTerminal else { return }
+        try transition(id) {
+            $0.phase = .failed(MapPackFailure(error))
+            $0.verifiedIdentity = nil
+            $0.resumeData = nil
+        }
+        if let attempt = op.attemptID { discard(attempt) }
     }
 
     private static func failure(_ failure: MapTransfer.Failure) -> MapPackFailure {

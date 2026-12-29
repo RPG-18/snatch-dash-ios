@@ -9,7 +9,8 @@ final class MapBackgroundEvents: NSObject, UIApplicationDelegate {
 
     static let manager = MapPackManager(
         root: MapPackStore.application.root, maps: MapPackStore.application.maps,
-        finishBackground: { identifier in await deliveries.finish(identifier) }
+        transfer: MapTransfer(stagingDirectory: MapPackStore.application.staging, batches: deliveries.batches),
+        finishBackground: { barrier in await deliveries.finish(barrier) }
     )
 
     func application(
@@ -60,18 +61,77 @@ final class MapBackgroundEvents: NSObject, UIApplicationDelegate {
 
 }
 
+struct MapBackgroundBarrier: Hashable, Sendable {
+    let identifier: String
+    let batch: UUID
+}
+
+/// Correlates registrations with the delegate callback before its event enters the stream.
+final class MapBackgroundBatches: Sendable {
+    private enum State {
+        case open(UUID), early(UUID), ready(UUID)
+    }
+
+    private let states = OSAllocatedUnfairLock(initialState: [String: State]())
+
+    func register(_ identifier: String) -> MapBackgroundBarrier? {
+        states.withLock { states in
+            let batch: UUID
+            switch states[identifier] {
+            case .open(let current):
+                batch = current
+            case .early(let early):
+                states[identifier] = nil
+                batch = early
+            case .ready:
+                states[identifier] = nil
+                return nil
+            case nil:
+                batch = UUID()
+                states[identifier] = .open(batch)
+            }
+            return MapBackgroundBarrier(identifier: identifier, batch: batch)
+        }
+    }
+
+    func emit(_ identifier: String) -> MapBackgroundBarrier {
+        states.withLock { states in
+            let batch: UUID
+            switch states[identifier] {
+            case .open(let current):
+                states[identifier] = nil
+                batch = current
+            case .early(let early), .ready(let early):
+                batch = early
+            case nil:
+                batch = UUID()
+                states[identifier] = .early(batch)
+            }
+            return MapBackgroundBarrier(identifier: identifier, batch: batch)
+        }
+    }
+
+    func processed(_ barrier: MapBackgroundBarrier) {
+        states.withLock { states in
+            if case .early(barrier.batch) = states[barrier.identifier] {
+                states[barrier.identifier] = .ready(barrier.batch)
+            }
+        }
+    }
+}
+
 @MainActor
 final class MapBackgroundDeliveries {
-    private var pending: [String: [(id: UUID, completion: () -> Void)]] = [:]
-    private var earlyBarriers: Set<String> = []
+    let batches = MapBackgroundBatches()
+    private var pending: [String: [(id: UUID, batch: UUID, completion: () -> Void)]] = [:]
 
     func register(_ identifier: String, completion: @escaping () -> Void) -> UUID? {
-        if earlyBarriers.remove(identifier) != nil {
+        guard let barrier = batches.register(identifier) else {
             completion()
             return nil
         }
         let id = UUID()
-        pending[identifier, default: []].append((id, completion))
+        pending[identifier, default: []].append((id, barrier.batch, completion))
         return id
     }
 
@@ -83,11 +143,15 @@ final class MapBackgroundDeliveries {
         handler.completion()
     }
 
-    func finish(_ identifier: String) {
-        guard let handlers = pending.removeValue(forKey: identifier) else {
-            earlyBarriers.insert(identifier)
-            return
+    func finish(_ barrier: MapBackgroundBarrier) {
+        batches.processed(barrier)
+        var completions: [() -> Void] = []
+        pending[barrier.identifier]?.removeAll { handler in
+            guard handler.batch == barrier.batch else { return false }
+            completions.append(handler.completion)
+            return true
         }
-        for handler in handlers { handler.completion() }
+        if pending[barrier.identifier]?.isEmpty == true { pending[barrier.identifier] = nil }
+        for completion in completions { completion() }
     }
 }

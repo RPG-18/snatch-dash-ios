@@ -17,7 +17,7 @@ final class MapTransfer: MapTransferring {
     enum Event: Sendable {
         case progress(attemptID: UUID, received: Int64, expected: Int64?)
         case completed(attemptID: UUID, result: Result<URL, Failure>)
-        case backgroundEventsFinished(identifier: String)
+        case backgroundEventsFinished(MapBackgroundBarrier)
     }
 
     enum Failure: Error, Equatable {
@@ -89,7 +89,9 @@ final class MapTransfer: MapTransferring {
     // One long-lived consumer persists results in the same order as the delegate calls.
     let events: AsyncStream<Event>
 
-    init(stagingDirectory: URL, baseURL: URL = MapManifest.server) {
+    init(
+        stagingDirectory: URL, baseURL: URL = MapManifest.server, batches: MapBackgroundBatches = MapBackgroundBatches()
+    ) {
         self.baseURL = baseURL
         let (events, sink) = AsyncStream.makeStream(of: Event.self)
         self.events = events
@@ -97,8 +99,8 @@ final class MapTransfer: MapTransferring {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         delegateQueue = queue
-        wifiSession = Self.makeSession(stagingDirectory, baseURL, false, queue, sink, completed)
-        cellularSession = Self.makeSession(stagingDirectory, baseURL, true, queue, sink, completed)
+        wifiSession = Self.makeSession(stagingDirectory, baseURL, false, queue, sink, completed, batches)
+        cellularSession = Self.makeSession(stagingDirectory, baseURL, true, queue, sink, completed, batches)
     }
 
     deinit {
@@ -110,13 +112,14 @@ final class MapTransfer: MapTransferring {
 
     private static func makeSession(
         _ stagingDirectory: URL, _ baseURL: URL, _ allowsCellularAccess: Bool, _ queue: OperationQueue,
-        _ sink: AsyncStream<Event>.Continuation, _ completed: OSAllocatedUnfairLock<Set<UUID>>
+        _ sink: AsyncStream<Event>.Continuation, _ completed: OSAllocatedUnfairLock<Set<UUID>>,
+        _ batches: MapBackgroundBatches
     ) -> URLSession {
         URLSession(
             configuration: configuration(allowsCellularAccess: allowsCellularAccess),
             delegate: Delegate(
                 stagingDirectory: stagingDirectory, baseURL: baseURL, allowsCellularAccess: allowsCellularAccess,
-                sink: sink, completed: completed
+                sink: sink, completed: completed, batches: batches
             ),
             delegateQueue: queue
         )
@@ -265,17 +268,23 @@ final class MapTransfer: MapTransferring {
                 try destination.withUnsafeFileSystemRepresentation { target in
                     guard let source, let target else { throw Failure.staging(code: Int(EINVAL)) }
                     guard renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 else {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                        let code = errno
+                        if code == EEXIST, (try? MapPackStore.stageExists(destination)) == true { return }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
                     }
                 }
             }
         } catch let failure as Failure {
             throw failure
         } catch {
-            let error = error as NSError
-            throw isOutOfSpace(error) ? .noSpace : .staging(code: error.code)
+            throw stagingFailure(error)
         }
         return destination
+    }
+
+    private static func stagingFailure(_ error: any Error) -> Failure {
+        let error = error as NSError
+        return isOutOfSpace(error) ? .noSpace : .staging(code: error.code)
     }
 
     // A resumed 206 describes only the suffix. URLSession (not the app) must assemble the entire file.
@@ -362,16 +371,19 @@ final class MapTransfer: MapTransferring {
         private let sink: AsyncStream<Event>.Continuation
         private let deliveries = OSAllocatedUnfairLock(initialState: [Int: Delivery]())
         private let completed: OSAllocatedUnfairLock<Set<UUID>>
+        private let batches: MapBackgroundBatches
 
         init(
             stagingDirectory: URL, baseURL: URL, allowsCellularAccess: Bool, sink: AsyncStream<Event>.Continuation,
-            completed: OSAllocatedUnfairLock<Set<UUID>> = OSAllocatedUnfairLock(initialState: [])
+            completed: OSAllocatedUnfairLock<Set<UUID>> = OSAllocatedUnfairLock(initialState: []),
+            batches: MapBackgroundBatches = MapBackgroundBatches()
         ) {
             self.stagingDirectory = stagingDirectory
             self.baseURL = baseURL
             self.allowsCellularAccess = allowsCellularAccess
             self.sink = sink
             self.completed = completed
+            self.batches = batches
         }
 
         func urlSession(
@@ -429,9 +441,34 @@ final class MapTransfer: MapTransferring {
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
             let delivery = deliveries.withLock { $0.removeValue(forKey: task.taskIdentifier) }
             guard let attemptID = MapTransfer.attemptID(task.taskDescription) else { return }
-            let result = delivery?.staged ?? .failure(failure(for: task, error: error, offset: delivery?.resumeOffset))
+            let result =
+                delivery?.staged
+                ?? completion(
+                    for: task, attempt: attemptID, error: error, offset: delivery?.resumeOffset)
             _ = completed.withLock { $0.insert(attemptID) }
             sink.yield(.completed(attemptID: attemptID, result: result))
+        }
+
+        private func completion(
+            for task: URLSessionTask, attempt: UUID, error: (any Error)?, offset: Int64?
+        ) -> Result<URL, Failure> {
+            guard error == nil else { return .failure(failure(for: task, error: error, offset: offset)) }
+            let stage = MapTransfer.stagedURL(for: attempt, in: stagingDirectory)
+            do {
+                guard try MapPackStore.stageExists(stage) else {
+                    return .failure(failure(for: task, error: nil, offset: offset))
+                }
+                let source = try MapTransfer.resumeSource(task.taskDescription)
+                if let response = task.response {
+                    _ = try MapTransfer.acceptedResponse(
+                        response, baseURL: baseURL, resumeSource: source, resumeOffset: offset)
+                }
+                return .success(stage)
+            } catch let failure as Failure {
+                return .failure(failure)
+            } catch {
+                return .failure(MapTransfer.stagingFailure(error))
+            }
         }
 
         private func failure(for task: URLSessionTask, error: (any Error)?, offset: Int64?) -> Failure {
@@ -462,7 +499,7 @@ final class MapTransfer: MapTransferring {
 
         func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
             let identifier = MapTransfer.identifierForSession(allowsCellularAccess: allowsCellularAccess)
-            sink.yield(.backgroundEventsFinished(identifier: identifier))
+            sink.yield(.backgroundEventsFinished(batches.emit(identifier)))
         }
     }
 }

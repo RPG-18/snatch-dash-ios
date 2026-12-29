@@ -44,6 +44,78 @@ struct MapCatalogTests {
         #expect(try await MapCatalog(root: root).cached()?.generatedAt == "first")
     }
 
+    @Test func archiveNameMismatchDoesNotReplaceCachedCatalog() async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let packs = ["north": try MapTestFiles.archive()]
+        let catalog = MapCatalog(root: root) { try MapTestFiles.response($0, generation: "first", packs: packs) }
+        _ = try await catalog.refresh(allowsCellular: false)
+        let bad = MapCatalog(root: root) { request in
+            let (data, response) = try MapTestFiles.response(request, generation: "second", packs: packs)
+            let json = String(decoding: data, as: UTF8.self)
+                .replacingOccurrences(of: "sample/north.pmtiles", with: "sample/south.pmtiles")
+            return (Data(json.utf8), response)
+        }
+        await #expect(throws: MapManifest.Invalid.malformed) { try await bad.refresh(allowsCellular: false) }
+        #expect(try await MapCatalog(root: root).cached()?.generatedAt == "first")
+    }
+
+    enum Overlap: CaseIterable, Sendable { case refresh, updates, newerFails, olderFails }
+
+    @Test(arguments: Overlap.allCases)
+    func overlappingRequestsUseTheLatestAcceptedCatalog(_ mode: Overlap) async throws {
+        let root = try MapTestFiles.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let older = try MapTestFiles.archive("older")
+        let newer = try MapTestFiles.archive("newer")
+        let (entered, signalEntry) = AsyncStream<Bool>.makeStream()
+        let (released, signalRelease) = AsyncStream<Bool>.makeStream()
+        let catalog = MapCatalog(root: root) { request in
+            if request.allowsCellularAccess {
+                return try MapTestFiles.response(
+                    request, status: mode == .newerFails ? 503 : 200, generation: "a-newer", packs: ["north": newer])
+            }
+            signalEntry.yield(true)
+            _ = try await mapTestWait(released) { $0 }
+            return try MapTestFiles.response(
+                request, status: mode == .olderFails ? 503 : 200, generation: "z-older", packs: ["north": older])
+        }
+        let olderRequest = Task {
+            switch mode {
+            case .updates:
+                let updates = try await catalog.updates(
+                    installed: ["north": MapTestFiles.digest(older)], allowsCellular: false)
+                #expect(updates == ["north": .available])
+            case .olderFails:
+                await #expect(throws: MapCatalog.Failure.http(503)) { try await catalog.refresh(allowsCellular: false) }
+            case .refresh, .newerFails:
+                let manifest = try await catalog.refresh(allowsCellular: false)
+                #expect(manifest.generatedAt == (mode == .newerFails ? "z-older" : "a-newer"))
+                #expect(manifest.region("north")?.sha256 == MapTestFiles.digest(mode == .newerFails ? older : newer))
+            }
+        }
+        defer {
+            olderRequest.cancel()
+            signalRelease.finish()
+            signalEntry.finish()
+        }
+
+        _ = try await mapTestWait(entered) { $0 }
+        if mode == .newerFails {
+            await #expect(throws: MapCatalog.Failure.http(503)) { try await catalog.refresh(allowsCellular: true) }
+        } else {
+            let manifest = try await catalog.refresh(allowsCellular: true)
+            #expect(manifest.generatedAt == "a-newer")
+            #expect(manifest.region("north")?.sha256 == MapTestFiles.digest(newer))
+        }
+        signalRelease.yield(true)
+        try await olderRequest.value
+
+        let cached = try await MapCatalog(root: root).cached()
+        #expect(cached?.generatedAt == (mode == .newerFails ? "z-older" : "a-newer"))
+        #expect(cached?.region("north")?.sha256 == MapTestFiles.digest(mode == .newerFails ? older : newer))
+    }
+
     @Test func checkUpdatesContactsOnlyIndexAndPreservesLocalFiles() async throws {
         let root = try MapTestFiles.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

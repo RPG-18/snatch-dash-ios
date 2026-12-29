@@ -18,7 +18,7 @@ actor MapCatalog {
     private let fetch: Fetch
     private let save: Save
     private var requestSequence = 0
-    private var savedSequence = 0
+    private var lastAccepted: (sequence: Int, manifest: MapManifest)?
 
     init(
         root: URL, base: URL = MapManifest.server,
@@ -50,12 +50,11 @@ actor MapCatalog {
         guard let response = response as? HTTPURLResponse, response.url == index else { throw Failure.invalidServer }
         guard response.statusCode == 200 else { throw Failure.http(response.statusCode) }
         let manifest = try MapManifest.parse(data)
-        if sequence > savedSequence {
-            try FileManager.default.createDirectory(
-                at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try save(data, cache)
-            savedSequence = sequence
-        }
+        if let lastAccepted, lastAccepted.sequence > sequence { return lastAccepted.manifest }
+        try FileManager.default.createDirectory(
+            at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try save(data, cache)
+        lastAccepted = (sequence, manifest)
         return manifest
     }
 
