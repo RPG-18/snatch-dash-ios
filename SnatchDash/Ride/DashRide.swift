@@ -13,15 +13,30 @@ final class DashRide {
         case user, disconnect, finish, authorization, location, video, connection
     }
 
+    typealias MapOpener =
+        @MainActor (URL, RideFrameSource, RideMapDiagnostics) async throws -> (
+            source: DashFrameSource, rejectedArchives: Bool
+        )
+
     private(set) var phase: Phase = .idle
     private(set) var notice: String?
     private(set) var reducedAccuracy = false
     private(set) var hasFix = false
     private var foreground = false
     @ObservationIgnored private let connection: DashConnection
+    @ObservationIgnored private let mapDirectory: URL?
+    @ObservationIgnored private let openMap: MapOpener
     @ObservationIgnored private let makeLocation: @MainActor () -> any RideLocationProviding
+    @ObservationIgnored private let makeNavigation:
+        @MainActor (AsyncStream<RideVoiceEvent>.Continuation) -> RideNavigation
+    @ObservationIgnored private let speechPlayback: (any RideSpeechPlayback)?
     @ObservationIgnored private var location: (any RideLocationProviding)?
     @ObservationIgnored private var renderer: RideFrameSource?
+    @ObservationIgnored private var navigation: RideNavigation?
+    @ObservationIgnored private var navigationInput: AsyncStream<RideNavigation.Input>.Continuation?
+    @ObservationIgnored private var navigationTask: Task<Void, Never>?
+    @ObservationIgnored private var speech: RideSpeechSession?
+    @ObservationIgnored private var speechTask: Task<Void, Never>?
     @ObservationIgnored private var attempt: UUID?
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var stopTask: Task<Void, Never>?
@@ -30,14 +45,34 @@ final class DashRide {
         @ObservationIgnored private var acceptance: AcceptanceRecorder?
         @ObservationIgnored private var acceptanceScope: AcceptanceRecorder.Scope?
         @ObservationIgnored private var acceptanceSoftwareEncoder = false
+        @ObservationIgnored private var acceptanceMap = false
+        @ObservationIgnored private var acceptanceClearProbe = false
     #endif
 
     init(
         connection: DashConnection,
-        makeLocation: @escaping @MainActor () -> any RideLocationProviding = { RideLocation() }
+        mapDirectory: URL? = nil,
+        openMap: @escaping MapOpener = DashRide.openMapSource,
+        makeLocation: @escaping @MainActor () -> any RideLocationProviding = { RideLocation() },
+        makeNavigation: @escaping @MainActor (AsyncStream<RideVoiceEvent>.Continuation) -> RideNavigation = {
+            RideNavigation(voiceObserver: $0)
+        },
+        speechPlayback: (any RideSpeechPlayback)? = nil
     ) {
         self.connection = connection
+        self.mapDirectory = mapDirectory
+        self.openMap = openMap
         self.makeLocation = makeLocation
+        self.makeNavigation = makeNavigation
+        self.speechPlayback = speechPlayback
+    }
+
+    private static func openMapSource(
+        directory: URL, renderer: RideFrameSource, diagnostics: RideMapDiagnostics
+    ) async throws -> (source: DashFrameSource, rejectedArchives: Bool) {
+        let engine = try await renderer.navigation.mapEngine()
+        let map = try await RideMapSource.open(directory: directory, engine: engine, diagnostics: diagnostics)
+        return (map.source(for: renderer), map.rejectedArchives)
     }
 
     func canStart(with snapshot: DashConnectionSnapshot) -> Bool {
@@ -54,10 +89,12 @@ final class DashRide {
     #if DEBUG
         func setAcceptance(_ recorder: AcceptanceRecorder?) { acceptance = recorder }
 
-        func startForAcceptance(_ scope: AcceptanceRecorder.Scope, softwareEncoder: Bool) {
+        func startForAcceptance(_ scope: AcceptanceRecorder.Scope, softwareEncoder: Bool, map: Bool, probeClear: Bool) {
             guard acceptance != nil, scope.task.isLock, canStart(with: snapshot) else { return }
             acceptanceScope = scope
             acceptanceSoftwareEncoder = softwareEncoder
+            acceptanceMap = map
+            acceptanceClearProbe = probeClear
             requestRide()
         }
     #endif
@@ -72,7 +109,10 @@ final class DashRide {
         phase = .authorizing
         #if DEBUG
             if let acceptanceScope {
-                acceptance?.record(.rideRequested, source: .operator, scope: acceptanceScope)
+                acceptance?.record(
+                    .rideRequested, details: .init(flags: ["map": acceptanceMap, "probeClear": acceptanceClearProbe]),
+                    source: .operator,
+                    scope: acceptanceScope)
             }
         #endif
         provider.onEvent = { [weak self] event in
@@ -89,12 +129,17 @@ final class DashRide {
     func setForeground(_ active: Bool) {
         foreground = active
         if active { checkAuthorization() }
+        speech?.setForeground(active)
     }
 
     func update(_ snapshot: DashConnectionSnapshot) {
         let previous = self.snapshot
         self.snapshot = snapshot
         guard attempt != nil else { return }
+        guard previous.requestID == snapshot.requestID else {
+            stop(reason: .connection)
+            return
+        }
         switch snapshot.phase {
         case .idle, .disconnecting, .failed:
             stop(reason: .connection)
@@ -115,13 +160,15 @@ final class DashRide {
     }
 
     func stop(reason: StopReason = .user) {
-        guard attempt != nil else { return }
+        guard let owner = attempt else { return }
         attempt = nil
         #if DEBUG
-            if let acceptanceScope {
-                acceptance?.record(
-                    .rideStopped, details: .init(codes: ["reason": reason.rawValue]), scope: acceptanceScope)
-                self.acceptanceScope = nil
+            acceptanceClearProbe = false
+            let recorder = acceptance
+            let scope = acceptanceScope
+            if let scope {
+                recorder?.record(.rideStopped, details: .init(codes: ["reason": reason.rawValue]), scope: scope)
+                acceptanceScope = nil
             }
         #endif
         location?.onEvent = nil
@@ -130,24 +177,57 @@ final class DashRide {
         hasFix = false
         reducedAccuracy = false
         guard let renderer else {
+            #if DEBUG
+                if let scope { recorder?.finishRideMap(scope: scope) }
+            #endif
             phase = .idle
             return
         }
         renderer.end()
         self.renderer = nil
+        navigationInput?.finish()
+        navigationInput = nil
+        navigation = nil
+        speechTask?.cancel()
+        speechTask = nil
+        speech?.receive(.clear)
+        speech = nil
+        let navigating = navigationTask
+        navigating?.cancel()
+        navigationTask = nil
         phase = .stopping
         let starting = startTask
         starting?.cancel()
         startTask = nil
         stopTask = Task { [weak self, connection] in
+            await connection.clearGuidanceSource(owner: owner)
             await starting?.value
-            await connection.stopProjection()
+            await connection.stopRideProjection(sourceID: renderer.source.id)
+            await navigating?.value
+            #if DEBUG
+                if let scope { recorder?.finishRideMap(scope: scope) }
+            #endif
             self?.stopTask = nil
             self?.phase = .idle
         }
     }
 
     func waitUntilStopped() async { await stopTask?.value }
+
+    func navigate(_ command: RideNavigation.Command) {
+        #if DEBUG
+            if case .cancel = command, let acceptanceScope, navigationInput != nil {
+                acceptance?.record(
+                    .rideGuidance, details: .init(codes: ["command": "cancel"]), source: .operator,
+                    scope: acceptanceScope)
+            }
+        #endif
+        navigationInput?.yield(.command(command))
+    }
+
+    func navigationUpdates() async -> AsyncStream<RideNavigation.Guidance>? {
+        await navigation?.guidanceUpdates()
+    }
 
     private static func canProject(with snapshot: DashConnectionSnapshot) -> Bool {
         guard snapshot.phase == .ready, !snapshot.projectionActive else { return false }
@@ -163,11 +243,11 @@ final class DashRide {
         case .authorizedWhenInUse, .authorizedAlways:
             let reduced = location.accuracy == .reducedAccuracy
             if reducedAccuracy != reduced {
-                renderer?.clearSpeed()
+                navigationInput?.yield(.unavailable)
                 reducedAccuracy = reduced
             }
-            if phase == .authorizing, foreground, Self.canProject(with: snapshot) {
-                beginProjection(location: location, token: attempt)
+            if phase == .authorizing, foreground, Self.canProject(with: snapshot), let requestID = snapshot.requestID {
+                beginProjection(location: location, token: attempt, requestID: requestID)
             }
         case .notDetermined where phase == .authorizing: break
         case .restricted:
@@ -176,13 +256,78 @@ final class DashRide {
         }
     }
 
-    private func beginProjection(location: any RideLocationProviding, token: UUID) {
+    private func startSpeech(for navigation: RideNavigation, events: AsyncStream<RideVoiceEvent>) {
+        let speech = RideSpeechSession(playback: speechPlayback, isCurrent: { navigation.isCurrent($0) })
+        speech.setForeground(foreground)
+        self.speech = speech
+        speechTask = Task { [weak speech] in
+            for await event in events {
+                guard !Task.isCancelled, let speech else { return }
+                speech.receive(event)
+            }
+        }
+    }
+
+    #if DEBUG
+        private func makeDiagnosticObserver(
+            _ scope: AcceptanceRecorder.Scope
+        ) -> (@Sendable (RideNavigation.Mode) -> Void)? {
+            guard let acceptance else { return nil }
+            return { mode in
+                guard mode != .idle, mode != .freeRide else { return }
+                acceptance.record(.rideGuidance, details: .init(codes: ["mode": mode.rawValue]), scope: scope)
+            }
+        }
+    #endif
+
+    private func mapDiagnostics() -> RideMapDiagnostics {
+        #if DEBUG
+            if let acceptance, let acceptanceScope { return acceptance.mapDiagnostics(for: acceptanceScope) }
+        #endif
+        return .journal
+    }
+
+    private var displayMap: Bool {
+        #if DEBUG
+            acceptanceScope == nil || acceptanceMap
+        #else
+            true
+        #endif
+    }
+
+    private func startNavigation() -> RideNavigation {
+        let (voiceEvents, voiceObserver) = AsyncStream<RideVoiceEvent>.makeStream()
+        let navigation = makeNavigation(voiceObserver)
+        self.navigation = navigation
+        startSpeech(for: navigation, events: voiceEvents)
+        let (inputs, continuation) = AsyncStream<RideNavigation.Input>.makeStream()
+        navigationInput = continuation
+        #if DEBUG
+            let diagnosticObserver = acceptanceScope.flatMap(makeDiagnosticObserver)
+        #endif
+        navigationTask = Task { @concurrent in
+            #if DEBUG
+                await navigation.setDiagnosticObserver(diagnosticObserver)
+            #endif
+            await navigation.start()
+            for await input in inputs {
+                if Task.isCancelled { break }
+                await navigation.receive(input)
+            }
+            await navigation.stop()
+        }
+        return navigation
+    }
+
+    private func beginProjection(location: any RideLocationProviding, token: UUID, requestID: UUID) {
         phase = .starting
-        let renderer = RideFrameSource()
+        let navigation = startNavigation()
+        let renderer = RideFrameSource(navigation: navigation)
         self.renderer = renderer
         #if DEBUG
             let audited = acceptanceScope != nil
             let softwareEncoder = acceptanceSoftwareEncoder
+            let probeClear = acceptanceClearProbe
             if let acceptanceScope {
                 acceptance?.record(
                     .rideLocationStarted, details: .init(flags: ["reducedAccuracy": reducedAccuracy]),
@@ -191,20 +336,42 @@ final class DashRide {
         #endif
         location.start()
         guard attempt == token else { return }
-        startTask = Task { [weak self, connection] in
+        let mapDirectory = displayMap ? self.mapDirectory : nil
+        let diagnostics = mapDiagnostics()
+        startTask = Task { [weak self, connection, openMap] in
             do {
+                let source: DashFrameSource
+                if let mapDirectory {
+                    let map = try await openMap(mapDirectory, renderer, diagnostics)
+                    try Task.checkCancellation()
+                    guard self?.attempt == token else { return }
+                    if map.rejectedArchives {
+                        self?.notice = "Некоторые офлайн-карты не удалось открыть."
+                    }
+                    source = map.source
+                } else {
+                    source = renderer.source
+                }
+                try await connection.setGuidanceSource(
+                    { navigation.dashGuidance(at: $0) }, owner: token, requestID: requestID,
+                    absence: { navigation.guidanceAbsenceLifetime() })
+                let started: Bool
                 #if DEBUG
+                    if audited && probeClear {
+                        await connection.enableClearProbe(owner: token)
+                    }
                     if audited {
-                        try await connection.startAcceptanceLive(renderer, softwareEncoder: softwareEncoder)
+                        started = try await connection.startAcceptanceRideProjection(
+                            renderer, source: source, softwareEncoder: softwareEncoder, requestID: requestID)
                     } else {
-                        try await connection.startProjection(source: renderer.source)
+                        started = try await connection.startRideProjection(source: source, requestID: requestID)
                     }
                 #else
-                    try await connection.startProjection(source: renderer.source)
+                    started = try await connection.startRideProjection(source: source, requestID: requestID)
                 #endif
                 guard let self, self.attempt == token else { return }
                 self.startTask = nil
-                self.phase = .active
+                if started || self.snapshot.videoState == .running { self.phase = .active }
             } catch is CancellationError {
                 let requested = await connection.requestsProjection(renderer.source.id)
                 guard let self, self.attempt == token else { return }
@@ -230,17 +397,21 @@ final class DashRide {
             case .locationCallback:
                 if let acceptanceScope { acceptance?.backgroundSample(.locationCallback, scope: acceptanceScope) }
         #endif
-        case .sample(let speed, let timestamp):
+        case .sample(let sample):
             #if DEBUG
-                if let acceptanceScope { acceptance?.backgroundSample(.locationSample, scope: acceptanceScope) }
+                if let acceptanceScope {
+                    acceptance?.backgroundPosition(hasSpeed: sample.speed != nil, scope: acceptanceScope)
+                }
             #endif
-            if renderer?.update(speed: speed, timestamp: timestamp, reducedAccuracy: reducedAccuracy) == true, !hasFix {
+            guard let navigationInput else { return }
+            navigationInput.yield(.measurement(sample, reducedAccuracy: reducedAccuracy))
+            if !hasFix {
                 hasFix = true
                 #if DEBUG
                     if let acceptanceScope { acceptance?.record(.rideFirstFix, scope: acceptanceScope) }
                 #endif
             }
-        case .unavailable: renderer?.clearSpeed()
+        case .unavailable: navigationInput?.yield(.unavailable)
         case .denied: denyLocation()
         case .failed: end(reason: .location, notice: "Не удалось получить геопозицию. Начните поездку заново.")
         }

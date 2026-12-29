@@ -16,12 +16,16 @@
                 let hardwareModel: String
                 let osVersion: String
                 let isSimulator: Bool
+                let isStand: Bool?
                 let dashModel: String
                 let dashFirmware: String
                 let sim: String
                 let conditions: String
 
-                init(dashModel: String, dashFirmware: String, sim: String = "unknown", conditions: String = "") {
+                init(
+                    dashModel: String, dashFirmware: String, sim: String = "unknown", conditions: String = "",
+                    isStand: Bool? = nil
+                ) {
                     let bundle = Bundle.main
                     appVersion =
                         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -39,6 +43,7 @@
                     self.dashFirmware = dashFirmware
                     self.sim = sim
                     self.conditions = conditions
+                    self.isStand = isStand
                 }
 
                 private static func readHardwareModel() -> String {
@@ -168,10 +173,19 @@
         static let startedEvent = "runStarted"
         static let finishedEvent = "runFinished"
         static let lossEvent = "evidenceLost"
-        static let defaultRoot = URL.applicationSupportDirectory.appending(
-            path: "Acceptance", directoryHint: .isDirectory)
+        static let defaultRoot: URL = {
+            #if targetEnvironment(simulator)
+                if let value = ProcessInfo.processInfo.environment["SNATCHDASH_UI_TEST_RUN_ID"],
+                    let id = UUID(uuidString: value)
+                {
+                    return FileManager.default.temporaryDirectory
+                        .appending(path: "AcceptanceUITests")
+                        .appending(path: id.uuidString, directoryHint: .isDirectory)
+                }
+            #endif
+            return URL.applicationSupportDirectory.appending(path: "Acceptance", directoryHint: .isDirectory)
+        }()
         fileprivate static let processID = UUID()
-        private static let processOrigin = ContinuousClock.now
         private static let utcFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
         private let root: URL
@@ -190,12 +204,16 @@
             self.root = root
             self.capacity = capacity
             self.onFailure = onFailure
-            _ = Self.processOrigin
+            _ = DashTiming.processOrigin
         }
 
         static func elapsedMilliseconds(at instant: ContinuousClock.Instant) -> Int {
-            let elapsed = processOrigin.duration(to: instant).components
-            return Int(elapsed.seconds) * 1_000 + Int(elapsed.attoseconds / 1_000_000_000_000_000)
+            Int(elapsedMilliseconds(DashTiming.processOrigin.duration(to: instant)))
+        }
+
+        static func elapsedMilliseconds(_ elapsed: Duration) -> Int64 {
+            let parts = elapsed.components
+            return parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
         }
 
         func start(_ header: AcceptanceEvent) async throws {

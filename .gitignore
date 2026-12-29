@@ -20,6 +20,7 @@ xcuserdata/
 .idea/
 
 # Local credentials
+/MapKit.local.xcconfig
 .env
 .env.*
 !.env.example

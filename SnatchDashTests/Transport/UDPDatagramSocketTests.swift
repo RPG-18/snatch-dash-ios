@@ -248,192 +248,314 @@ struct UDPDatagramSocketTests {
         )
         await second.close()
     }
-    @Test func eagainRetryDoesNotCrossPausedTrafficBarrier() async throws {
-        let interfaceIndex = try loopbackInterfaceIndex()
-        let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
-        let probe = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
-        let retry = ControlledWriteRetry()
-        let (events, eventContinuation) = AsyncStream<PausedSendEvent>.makeStream()
-        let gate = DashTrafficGate(onBlocked: {
-            eventContinuation.yield(.blocked)
-        })
-        let sender = try await UDPDatagramSocket.open(
-            interfaceIndex: interfaceIndex,
-            trafficGate: gate,
-            systemCalls: retry.systemCalls
-        )
-        let payload = Data([0x31, 0x41, 0x59])
-        let send = Task {
-            let outcome = await sendOutcome {
-                try await sender.send(payload, host: "127.0.0.1", port: receiver.localPort)
+
+    @Test(.timeLimit(.minutes(1)))
+    func socketDeadlineCancelsAnEmptyStream() async {
+        let (events, continuation) = AsyncStream<Void>.makeStream()
+        defer { continuation.finish() }
+        await #expect(throws: SocketWaitError.timeout) {
+            try await withSocketDeadline(timeout: .milliseconds(50)) {
+                var iterator = events.makeAsyncIterator()
+                let received = await iterator.next() != nil
+                try Task.checkCancellation()
+                try #require(received)
             }
-            eventContinuation.yield(.finished(outcome))
-            return outcome
         }
-
-        await retry.waitUntilWriteWait()
-        gate.setPaused(true)
-        retry.makeWritable()
-
-        var iterator = events.makeAsyncIterator()
-        #expect(await iterator.next() == .blocked)
-
-        let probePayload = Data([0xA5])
-        try await probe.send(probePayload, host: "127.0.0.1", port: receiver.localPort)
-        #expect(try await receiver.receive().data == probePayload)
-
-        gate.setPaused(false)
-        #expect(await send.value == .sent)
-        #expect(try await receiver.receive().data == payload)
-
-        await sender.close()
-        await probe.close()
-        await receiver.close()
-        gate.close()
-        eventContinuation.finish()
     }
 
-    @Test("An invalidated codec cannot send after a paused gate or EAGAIN wait", arguments: [true, false])
-    func pendingCodecDatagramIsSkipped(waitAtTrafficGate: Bool) async throws {
+    @Test(.timeLimit(.minutes(1)))
+    func socketDeadlineCancelsReceiveWithoutClosingTheSocket() async throws {
         let interfaceIndex = try loopbackInterfaceIndex()
-        let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
-        let retry = ControlledWriteRetry(failFirstSend: !waitAtTrafficGate)
-        let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
-        let gate = DashTrafficGate(onBlocked: { blockedContinuation.yield() })
-        gate.setPaused(waitAtTrafficGate)
-        let sender = try await UDPDatagramSocket.open(
-            interfaceIndex: interfaceIndex,
-            trafficGate: gate,
-            systemCalls: retry.systemCalls
-        )
-        let generation = DashCodecGeneration()
-        let pendingSend = Task {
-            try await sender.send(
-                Data([0xA1]), host: "127.0.0.1", port: receiver.localPort, codecGeneration: generation)
-        }
-
-        if waitAtTrafficGate {
-            var iterator = blocked.makeAsyncIterator()
-            _ = await iterator.next()
-        } else {
-            await retry.waitUntilWriteWait()
-        }
-
-        generation.invalidate()
-        gate.setPaused(false)
-        retry.makeWritable()
-
+        let socket = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
         do {
-            #expect(try await pendingSend.value == .obsoleteCodecGeneration)
-            #expect(retry.sendAttempts == (waitAtTrafficGate ? 0 : 1))
-
-            let fresh = Data([0xB2])
-            let result = try await sender.send(
-                fresh, host: "127.0.0.1", port: receiver.localPort, codecGeneration: DashCodecGeneration())
-            #expect(result == .sent)
-            #expect(try await receiver.receive().data == fresh)
+            await #expect(throws: SocketWaitError.timeout) {
+                try await withSocketDeadline(timeout: .milliseconds(50)) { try await socket.receive() }
+            }
+            let payload = Data([0xA5])
+            try await socket.send(payload, host: "127.0.0.1", port: socket.localPort)
+            let received = try await withSocketDeadline { try await socket.receive() }
+            #expect(received.data == payload)
         } catch {
-            await sender.close()
-            await receiver.close()
+            await socket.close()
             throw error
         }
-
-        await sender.close()
-        await receiver.close()
-        blockedContinuation.finish()
+        await socket.close()
     }
 
-    @Test func cancellationAndCloseCompleteWhileSocketIsPaused() async throws {
-        let interfaceIndex = try loopbackInterfaceIndex()
-        let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
-        let probe = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
-        let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
-        let gate = DashTrafficGate(onBlocked: {
-            blockedContinuation.yield()
-        })
-        gate.setPaused(true)
-        let sender = try await UDPDatagramSocket.open(
-            interfaceIndex: interfaceIndex,
-            trafficGate: gate
-        )
-
-        let active = Task {
-            await sendOutcome {
-                try await sender.send(Data([0x10]), host: "127.0.0.1", port: receiver.localPort)
+    #if DEBUG
+        @Test func eagainRetryDoesNotCrossPausedTrafficBarrier() async throws {
+            let interfaceIndex = try loopbackInterfaceIndex()
+            let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let probe = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let retry = ControlledWriteRetry()
+            let (events, eventContinuation) = AsyncStream<PausedSendEvent>.makeStream()
+            let gate = DashTrafficGate(onBlocked: {
+                eventContinuation.yield(.blocked)
+            })
+            let sender = try await UDPDatagramSocket.open(
+                interfaceIndex: interfaceIndex,
+                trafficGate: gate,
+                systemCalls: retry.systemCalls
+            )
+            let payload = Data([0x31, 0x41, 0x59])
+            let send = Task {
+                let outcome = await sendOutcome {
+                    try await sender.send(payload, host: "127.0.0.1", port: receiver.localPort)
+                }
+                eventContinuation.yield(.finished(outcome))
+                return outcome
             }
-        }
-        var blockedIterator = blocked.makeAsyncIterator()
-        _ = await blockedIterator.next()
 
-        let queued = Task {
-            await sendOutcome {
-                try await sender.send(Data([0x20]), host: "127.0.0.1", port: receiver.localPort)
+            await retry.waitUntilWriteWait()
+            gate.setPaused(true)
+            retry.makeWritable()
+
+            var iterator = events.makeAsyncIterator()
+            #expect(await iterator.next() == .blocked)
+
+            let probePayload = Data([0xA5])
+            try await probe.send(probePayload, host: "127.0.0.1", port: receiver.localPort)
+            #expect(try await receiver.receive().data == probePayload)
+
+            gate.setPaused(false)
+            #expect(await send.value == .sent)
+            #expect(try await receiver.receive().data == payload)
+
+            await sender.close()
+            await probe.close()
+            await receiver.close()
+            gate.close()
+            eventContinuation.finish()
+        }
+
+        @Test("An invalidated codec cannot send after a paused gate or EAGAIN wait", arguments: [true, false])
+        func pendingCodecDatagramIsSkipped(waitAtTrafficGate: Bool) async throws {
+            let interfaceIndex = try loopbackInterfaceIndex()
+            let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let retry = ControlledWriteRetry(failFirstSend: !waitAtTrafficGate)
+            let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+            let gate = DashTrafficGate(onBlocked: { blockedContinuation.yield() })
+            gate.setPaused(waitAtTrafficGate)
+            let sender = try await UDPDatagramSocket.open(
+                interfaceIndex: interfaceIndex,
+                trafficGate: gate,
+                systemCalls: retry.systemCalls
+            )
+            let generation = DashCodecGeneration()
+            let pendingSend = Task {
+                try await sender.send(
+                    Data([0xA1]), host: "127.0.0.1", port: receiver.localPort, codecGeneration: generation)
             }
-        }
-        queued.cancel()
-        #expect(await queued.value == .cancelled)
 
-        await sender.close()
-        #expect(await active.value == .cancelled)
-        gate.setPaused(false)
-        try await gate.wait()
-
-        let probePayload = Data([0x7E])
-        try await probe.send(probePayload, host: "127.0.0.1", port: receiver.localPort)
-        #expect(try await receiver.receive().data == probePayload)
-
-        await probe.close()
-        await receiver.close()
-        gate.close()
-        blockedContinuation.finish()
-    }
-
-    @Test func closingControlTransportClosesSharedGateAndWakesRTPAttempt() async throws {
-        let interfaceIndex = try loopbackInterfaceIndex()
-        let link = try loopbackLink(interfaceIndex: interfaceIndex)
-        let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
-        let gate = DashTrafficGate(onBlocked: {
-            blockedContinuation.yield()
-        })
-        gate.setPaused(true)
-        let control = try await DashUDPTransport.open(
-            link: link,
-            controlLocalPort: 0,
-            receivePort: 0,
-            controlRemotePort: 1,
-            trafficGate: gate
-        )
-        let rtp = try await UDPDatagramSocket.open(
-            interfaceIndex: interfaceIndex,
-            trafficGate: gate
-        )
-        let controlPacket = try K1GPacket.build([
-            K1GTLV(type: 0x01, subtype: 0x01, value: Data())
-        ])
-        let controlSend = Task {
-            await sendOutcome {
-                try await control.send(controlPacket)
+            if waitAtTrafficGate {
+                var iterator = blocked.makeAsyncIterator()
+                _ = await iterator.next()
+            } else {
+                await retry.waitUntilWriteWait()
             }
-        }
-        let rtpSend = Task {
-            await sendOutcome {
-                try await rtp.send(Data([0x80]), host: "127.0.0.1", port: 1)
+
+            generation.invalidate()
+            gate.setPaused(false)
+            retry.makeWritable()
+
+            do {
+                #expect(try await pendingSend.value == .obsoleteCodecGeneration)
+                #expect(retry.sendAttempts == (waitAtTrafficGate ? 0 : 1))
+
+                let fresh = Data([0xB2])
+                let result = try await sender.send(
+                    fresh, host: "127.0.0.1", port: receiver.localPort, codecGeneration: DashCodecGeneration())
+                #expect(result == .sent)
+                #expect(try await receiver.receive().data == fresh)
+            } catch {
+                await sender.close()
+                await receiver.close()
+                throw error
             }
+
+            await sender.close()
+            await receiver.close()
+            blockedContinuation.finish()
         }
-        var blockedIterator = blocked.makeAsyncIterator()
-        _ = await blockedIterator.next()
-        _ = await blockedIterator.next()
 
-        await control.close()
+        @Test(.timeLimit(.minutes(1)))
+        func revokedControlDatagramSkipsSyscallAndReusesSequence() async throws {
+            let interfaceIndex = try loopbackInterfaceIndex()
+            let link = try loopbackLink(interfaceIndex: interfaceIndex)
+            let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+            let gate = DashTrafficGate(onBlocked: { blockedContinuation.yield() })
+            let retry = ControlledWriteRetry(failFirstSend: false)
+            let sender = try await UDPDatagramSocket.open(
+                interfaceIndex: interfaceIndex, trafficGate: gate, systemCalls: retry.systemCalls)
+            let transport = DashUDPTransport(
+                link: link,
+                controlRemotePort: receiver.localPort,
+                transmitter: LoopbackControlSender(socket: sender),
+                receiver: receiver,
+                initialSequence: 0xFF,
+                trafficGate: gate
+            )
+            let routeCard = try K1GPacket.build([K1GTLV(type: 0x05, subtype: 0x01, value: Data())])
+            let activeNav = try K1GPacket.build([K1GTLV(type: 0x05, subtype: 0x02, value: Data())])
+            let heartbeat = try K1GCodec.encode(.heartbeat())
+            let expectedRouteCard = try K1GPacket.patchSequence(routeCard, sequence: 0xFF)
+            let expectedHeartbeat = try K1GPacket.patchSequence(heartbeat, sequence: 0)
+            let lifetime = DashCodecGeneration()
+            defer { blockedContinuation.finish() }
 
-        #expect(await controlSend.value == .cancelled)
-        #expect(await rtpSend.value == .cancelled)
-        await #expect(throws: CancellationError.self) {
+            do {
+                try #require(try await transport.send(routeCard, guidanceLifetime: lifetime) == .sent)
+                let first = try await withSocketDeadline { try await receiver.receive() }
+                #expect(first.data == expectedRouteCard)
+            } catch {
+                await transport.close()
+                throw error
+            }
+
+            gate.setPaused(true)
+            let stalled = Task { try await transport.send(activeNav, guidanceLifetime: lifetime) }
+            do {
+                try await withSocketDeadline {
+                    var iterator = blocked.makeAsyncIterator()
+                    let received = await iterator.next() != nil
+                    try Task.checkCancellation()
+                    try #require(received)
+                }
+                lifetime.invalidate()
+                gate.setPaused(false)
+                #expect(try await stalled.value == .obsoleteCodecGeneration)
+            } catch {
+                lifetime.invalidate()
+                stalled.cancel()
+                gate.setPaused(false)
+                blockedContinuation.finish()
+                await transport.close()
+                _ = await stalled.result
+                throw error
+            }
+
+            do {
+                #expect(retry.sendAttempts == 1)
+                try await transport.send(heartbeat)
+                let last = try await withSocketDeadline { try await receiver.receive() }
+                #expect(last.data == expectedHeartbeat)
+                #expect(retry.sendAttempts == 2)
+            } catch {
+                await transport.close()
+                throw error
+            }
+            await transport.close()
+        }
+
+        @Test func cancellationAndCloseCompleteWhileSocketIsPaused() async throws {
+            let interfaceIndex = try loopbackInterfaceIndex()
+            let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let probe = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+            let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+            let gate = DashTrafficGate(onBlocked: {
+                blockedContinuation.yield()
+            })
+            gate.setPaused(true)
+            let sender = try await UDPDatagramSocket.open(
+                interfaceIndex: interfaceIndex,
+                trafficGate: gate
+            )
+
+            let active = Task {
+                await sendOutcome {
+                    try await sender.send(Data([0x10]), host: "127.0.0.1", port: receiver.localPort)
+                }
+            }
+            var blockedIterator = blocked.makeAsyncIterator()
+            _ = await blockedIterator.next()
+
+            let queued = Task {
+                await sendOutcome {
+                    try await sender.send(Data([0x20]), host: "127.0.0.1", port: receiver.localPort)
+                }
+            }
+            queued.cancel()
+            #expect(await queued.value == .cancelled)
+
+            await sender.close()
+            #expect(await active.value == .cancelled)
+            gate.setPaused(false)
             try await gate.wait()
+
+            let probePayload = Data([0x7E])
+            try await probe.send(probePayload, host: "127.0.0.1", port: receiver.localPort)
+            #expect(try await receiver.receive().data == probePayload)
+
+            await probe.close()
+            await receiver.close()
+            gate.close()
+            blockedContinuation.finish()
         }
 
-        await rtp.close()
-        blockedContinuation.finish()
+        @Test func closingControlTransportClosesSharedGateAndWakesRTPAttempt() async throws {
+            let interfaceIndex = try loopbackInterfaceIndex()
+            let link = try loopbackLink(interfaceIndex: interfaceIndex)
+            let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+            let gate = DashTrafficGate(onBlocked: {
+                blockedContinuation.yield()
+            })
+            gate.setPaused(true)
+            let control = try await DashUDPTransport.open(
+                link: link,
+                controlLocalPort: 0,
+                receivePort: 0,
+                controlRemotePort: 1,
+                trafficGate: gate
+            )
+            let rtp = try await UDPDatagramSocket.open(
+                interfaceIndex: interfaceIndex,
+                trafficGate: gate
+            )
+            let controlPacket = try K1GPacket.build([
+                K1GTLV(type: 0x01, subtype: 0x01, value: Data())
+            ])
+            let controlSend = Task {
+                await sendOutcome {
+                    try await control.send(controlPacket)
+                }
+            }
+            let rtpSend = Task {
+                await sendOutcome {
+                    try await rtp.send(Data([0x80]), host: "127.0.0.1", port: 1)
+                }
+            }
+            var blockedIterator = blocked.makeAsyncIterator()
+            _ = await blockedIterator.next()
+            _ = await blockedIterator.next()
+
+            await control.close()
+
+            #expect(await controlSend.value == .cancelled)
+            #expect(await rtpSend.value == .cancelled)
+            await #expect(throws: CancellationError.self) {
+                try await gate.wait()
+            }
+
+            await rtp.close()
+            blockedContinuation.finish()
+        }
+    #endif
+}
+
+private enum SocketWaitError: Error { case timeout }
+
+private func withSocketDeadline<T: Sendable>(
+    timeout: Duration = .seconds(3), _ operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { group in
+        group.addTask { try await operation() }
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            throw SocketWaitError.timeout
+        }
+        defer { group.cancelAll() }
+        return try #require(try await group.next())
     }
 }
 
@@ -444,96 +566,110 @@ private enum ReaderOutcome: Sendable, Equatable {
     case cancelled
 }
 
-private enum SocketSendOutcome: Sendable, Equatable {
-    case sent
-    case cancelled
-    case transport(DashTransportError)
-    case unexpected
-}
-
-private enum PausedSendEvent: Sendable, Equatable {
-    case blocked
-    case finished(SocketSendOutcome)
-}
-
-private func sendOutcome(
-    _ operation: @escaping @Sendable () async throws -> Void
-) async -> SocketSendOutcome {
-    do {
-        try await operation()
-        return .sent
-    } catch is CancellationError {
-        return .cancelled
-    } catch let error as DashTransportError {
-        return .transport(error)
-    } catch {
-        return .unexpected
-    }
-}
-
-private final class ControlledWriteRetry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var shouldFail: Bool
-    private var attempts = 0
-    private var writeContinuation: CheckedContinuation<Void, Never>?
-    private var writable = false
-    private let writeWaits: AsyncStream<Void>
-    private let writeWaitContinuation: AsyncStream<Void>.Continuation
-
-    init(failFirstSend: Bool = true) {
-        shouldFail = failFirstSend
-        (writeWaits, writeWaitContinuation) = AsyncStream.makeStream()
+#if DEBUG
+    private enum SocketSendOutcome: Sendable, Equatable {
+        case sent
+        case cancelled
+        case transport(DashTransportError)
+        case unexpected
     }
 
-    var sendAttempts: Int { lock.withLock { attempts } }
-
-    var systemCalls: UDPSocketSystemCalls {
-        UDPSocketSystemCalls(
-            failure: { [self] operation, _ in
-                guard operation == .send else { return nil }
-                return lock.withLock {
-                    attempts += 1
-                    guard shouldFail else { return nil }
-                    shouldFail = false
-                    return EAGAIN
-                }
-            },
-            waitForWrite: { [self] in
-                writeWaitContinuation.yield()
-                await withCheckedContinuation { continuation in
-                    let resumeNow = lock.withLock {
-                        if writable {
-                            writable = false
-                            return true
-                        }
-                        writeContinuation = continuation
-                        return false
-                    }
-                    if resumeNow {
-                        continuation.resume()
-                    }
-                }
-            }
-        )
+    private enum PausedSendEvent: Sendable, Equatable {
+        case blocked
+        case finished(SocketSendOutcome)
     }
 
-    func waitUntilWriteWait() async {
-        var iterator = writeWaits.makeAsyncIterator()
-        _ = await iterator.next()
-    }
-
-    func makeWritable() {
-        let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
-            guard let continuation = writeContinuation else {
-                writable = true
-                return nil
-            }
-            writeContinuation = nil
-            return continuation
+    private func sendOutcome(
+        _ operation: @escaping @Sendable () async throws -> Void
+    ) async -> SocketSendOutcome {
+        do {
+            try await operation()
+            return .sent
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as DashTransportError {
+            return .transport(error)
+        } catch {
+            return .unexpected
         }
-        continuation?.resume()
     }
-}
+
+    private struct LoopbackControlSender: DashDatagramSending {
+        let socket: UDPDatagramSocket
+
+        func send(
+            _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+        ) async throws -> DashDatagramSendResult {
+            try await socket.send(data, host: "127.0.0.1", port: port, codecGeneration: codecGeneration)
+        }
+
+        func close() async { await socket.close() }
+    }
+
+    private final class ControlledWriteRetry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var shouldFail: Bool
+        private var attempts = 0
+        private var writeContinuation: CheckedContinuation<Void, Never>?
+        private var writable = false
+        private let writeWaits: AsyncStream<Void>
+        private let writeWaitContinuation: AsyncStream<Void>.Continuation
+
+        init(failFirstSend: Bool = true) {
+            shouldFail = failFirstSend
+            (writeWaits, writeWaitContinuation) = AsyncStream.makeStream()
+        }
+
+        var sendAttempts: Int { lock.withLock { attempts } }
+
+        var systemCalls: UDPSocketSystemCalls {
+            UDPSocketSystemCalls(
+                failure: { [self] operation, _ in
+                    guard operation == .send else { return nil }
+                    return lock.withLock {
+                        attempts += 1
+                        guard shouldFail else { return nil }
+                        shouldFail = false
+                        return EAGAIN
+                    }
+                },
+                waitForWrite: { [self] in
+                    writeWaitContinuation.yield()
+                    await withCheckedContinuation { continuation in
+                        let resumeNow = lock.withLock {
+                            if writable {
+                                writable = false
+                                return true
+                            }
+                            writeContinuation = continuation
+                            return false
+                        }
+                        if resumeNow {
+                            continuation.resume()
+                        }
+                    }
+                }
+            )
+        }
+
+        func waitUntilWriteWait() async {
+            var iterator = writeWaits.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+
+        func makeWritable() {
+            let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+                guard let continuation = writeContinuation else {
+                    writable = true
+                    return nil
+                }
+                writeContinuation = nil
+                return continuation
+            }
+            continuation?.resume()
+        }
+    }
+#endif
 
 private func loopbackInterfaceIndex() throws -> UInt32 {
     let interfaceIndex = if_nametoindex("lo0")

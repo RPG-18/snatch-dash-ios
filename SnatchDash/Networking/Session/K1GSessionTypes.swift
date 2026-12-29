@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 protocol DashSessionService: Sendable {
     func run() async throws
@@ -64,29 +65,121 @@ enum K1GSessionError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-struct K1GRouteSnapshot: Sendable, Equatable {
-    var title: String
-    var maneuver: UInt8?
-    var primaryUnit: UInt8?
-    var totalDistance: UInt16?
-    var totalUnit: UInt8?
-    var etaHHMM: String?
-
-    init(
-        title: String,
-        maneuver: UInt8? = nil,
-        primaryUnit: UInt8? = nil,
-        totalDistance: UInt16? = nil,
-        totalUnit: UInt8? = nil,
-        etaHHMM: String? = nil
-    ) {
-        self.title = title
-        self.maneuver = maneuver
-        self.primaryUnit = primaryUnit
-        self.totalDistance = totalDistance
-        self.totalUnit = totalUnit
-        self.etaHHMM = etaHHMM
+struct K1GClearPolicy: Sendable {
+    struct Firmware: Sendable {
+        let modelSubtype: UInt8
+        let model: Data
+        let versionSubtype: UInt8
+        let version: Data
     }
+
+    static let verified: [Firmware] = []
+
+    private let verified: [Firmware]
+    private var matches: [(model: Bool, version: Bool)]
+
+    init(verified: [Firmware] = Self.verified) {
+        self.verified = verified
+        matches = Array(repeating: (false, false), count: verified.count)
+    }
+
+    func forNewSession() -> Self { .init(verified: verified) }
+
+    mutating func observe(subtype: UInt8, value: Data?) {
+        for index in verified.indices {
+            let rule = verified[index]
+            if subtype == rule.modelSubtype {
+                matches[index].model = !rule.model.isEmpty && value == rule.model
+            }
+            if subtype == rule.versionSubtype {
+                matches[index].version = !rule.version.isEmpty && value == rule.version
+            }
+        }
+    }
+
+    var allowsEmptyTitle: Bool {
+        verified.indices.contains {
+            matches[$0].model && matches[$0].version && verified[$0].modelSubtype != verified[$0].versionSubtype
+        }
+    }
+}
+
+typealias K1GGuidanceSource = @Sendable (Date) -> K1GGuidanceSnapshot?
+
+final class K1GGuidanceFeed: Sendable {
+    typealias GuidanceAbsence = @Sendable () -> DashCodecGeneration?
+
+    private struct Binding: Sendable {
+        let owner: UUID
+        let absence: GuidanceAbsence?
+        let source: K1GGuidanceSource
+        let lifetime = DashCodecGeneration()
+        #if DEBUG && os(iOS)
+            var probeEnabled = false
+        #endif
+    }
+
+    private let binding = OSAllocatedUnfairLock<Binding?>(initialState: nil)
+
+    func bind(owner: UUID, absence: GuidanceAbsence? = nil, source: @escaping K1GGuidanceSource) {
+        binding.withLock {
+            $0?.lifetime.invalidate()
+            $0 = Binding(owner: owner, absence: absence, source: source)
+        }
+    }
+
+    func clear(owner: UUID) {
+        binding.withLock {
+            guard $0?.owner == owner else { return }
+            $0?.lifetime.invalidate()
+            $0 = nil
+        }
+    }
+
+    func reset() {
+        binding.withLock {
+            $0?.lifetime.invalidate()
+            $0 = nil
+        }
+    }
+
+    func snapshot(at date: Date) -> K1GGuidanceSnapshot? {
+        guard let current = binding.withLock({ $0 }), var snapshot = current.source(date),
+            current.lifetime.isValid
+        else { return nil }
+        snapshot.lifetime = DashCodecGeneration(codec: current.lifetime, scene: snapshot.lifetime)
+        snapshot.bindingOwner = current.owner
+        return snapshot
+    }
+
+    #if DEBUG && os(iOS)
+        func enableClearProbe(owner: UUID) {
+            binding.withLock {
+                guard $0?.owner == owner else { return }
+                $0?.probeEnabled = true
+            }
+        }
+    #endif
+
+    func clearLifetime(for owner: UUID, permission: DashCodecGeneration?) -> DashCodecGeneration? {
+        guard let current = binding.withLock({ $0 }), current.owner == owner,
+            let absence = current.absence?(), absence.isValid, current.lifetime.isValid
+        else { return nil }
+        #if DEBUG && os(iOS)
+            if current.probeEnabled { return DashCodecGeneration(codec: current.lifetime, scene: absence) }
+        #endif
+        guard let permission, permission.isValid else { return nil }
+        let lifetime = DashCodecGeneration(codec: current.lifetime, scene: absence)
+        return DashCodecGeneration(codec: permission, scene: lifetime)
+    }
+}
+
+struct K1GGuidanceSnapshot: Sendable {
+    let title: String
+    let etaHHMM: String
+    let navigation: K1GNavigationSnapshot
+    var lifetime: DashCodecGeneration
+    var bindingOwner: UUID? = nil
 }
 
 struct K1GNavigationSnapshot: Sendable, Equatable {

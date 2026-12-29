@@ -50,6 +50,7 @@
         private func missing(for criterion: AcceptanceCriterion, window: Window, start: AcceptanceEvent) -> [String] {
             var missing = window.machineRequirements(for: criterion)
             if environment?.isSimulator != false { missing.append("Физический iPhone") }
+            if environment?.isStand == true { missing.append("Локальный стенд — аппаратный результат недоступен") }
             if criterion != .signing,
                 environment?.dashModel.isEmpty != false || environment?.dashFirmware.isEmpty != false
             {

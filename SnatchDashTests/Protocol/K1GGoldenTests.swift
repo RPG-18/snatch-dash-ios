@@ -71,6 +71,13 @@ struct K1GGoldenTests {
         )
     }
 
+    @Test func emptyGuidanceTitleContainsOnlyTheTitleTLV() throws {
+        let datagram = try K1GCodec.encode(.emptyGuidanceTitle)
+        let fields = try K1GPacket.parseIncoming(datagram)
+        #expect(fields.count == 2)  // Envelope plus one title TLV.
+        #expect(fields.last == K1GTLV(type: 0x05, subtype: 0x01, bytes: 0x00))
+    }
+
     @Test("Route and active navigation match captured cards")
     func navigationCards() throws {
         let route = try K1GCodec.encode(.routeCard(K1GRouteCard(title: "Taille de Mas du Gr")))
@@ -149,17 +156,14 @@ struct K1GGoldenTests {
         )
     }
 
-    @Test("Navigation script retains captured pauses and one nav start")
+    @Test("Navigation entry has no route or maneuver cards")
     func navigationScript() {
-        let steps = K1GScripts.enterNavMode(destinationName: "Home")
-        #expect(steps.count == 10)
-        #expect(
-            steps.map(\.pauseAfter) == [
-                .milliseconds(40), .milliseconds(40), .milliseconds(100), .milliseconds(500),
-                .milliseconds(500), .milliseconds(500), .milliseconds(60), .milliseconds(10),
-                .milliseconds(40), .zero,
-            ])
-        #expect(steps.filter { $0.command == .navStart }.count == 1)
+        let steps = K1GScripts.enterNavMode()
+        #expect(steps.map(\.command) == [.navContext, .emptyLists, .projectionFrame, .navPlaceholder, .navStart])
+        let expectedPauses: [Duration] = [
+            .milliseconds(40), .milliseconds(40), .milliseconds(60), .milliseconds(10), .zero,
+        ]
+        #expect(steps.map(\.pauseAfter) == expectedPauses)
     }
 
     @Test("Sequence patch changes only byte 16 and wraps as UInt8")

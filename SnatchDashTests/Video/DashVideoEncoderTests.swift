@@ -397,6 +397,43 @@ struct DashVideoEncoderTests {
             }
         }
 
+        @Test("A revoked scene still reports current codec errors, but retired callbacks are ignored")
+        func revokedSceneCallbackRecoversCurrentSession() async throws {
+            let pending = PendingCallbacks()
+            try await withEncoder(recoveryEncoder(pending, signal: .callback)) { encoder in
+                let source = Self.recoverySource(allowed: { true })
+                let scene = DashCodecGeneration()
+                let revokedSource = DashFrameSource(
+                    codecRecoveryAllowed: { true }, sceneGeneration: { scene }, draw: source.draw)
+                var iterator = encoder.output.makeAsyncIterator()
+
+                try #require(await encoder.submit(source: source, presentationTime: .zero, profile: .idle, epoch: 5))
+                try pending.complete(index: 0)
+                let first = try #require(await iterator.next())
+                let former = try #require(first.codecGeneration)
+                await encoder.acknowledge(first.id)
+
+                try #require(
+                    await encoder.submit(
+                        source: revokedSource, presentationTime: .milliseconds(500), profile: .idle, epoch: 5))
+                scene.invalidate()
+                pending.fail(index: 1, status: kVTInvalidSessionErr)
+                await encoder.acknowledge(0)  // barrier after the asynchronous error
+                #expect(!former.isValid)
+
+                try #require(
+                    await encoder.submit(source: source, presentationTime: .seconds(1), profile: .idle, epoch: 5))
+                #expect(pending.forcedKeyFrame(index: 2))
+                pending.fail(index: 1, status: kVTParameterErr)
+                try pending.complete(index: 2)
+                let resumed = try #require(await iterator.next())
+                let current = try #require(resumed.codecGeneration)
+                #expect(current !== former && current.isValid)
+                #expect(resumed.accessUnit.presentationTime == .seconds(1))
+                #expect(resumed.accessUnit.isKeyFrame)
+            }
+        }
+
         @Test("Replacement discards a completed but unyielded old frame")
         func discardsOldOrderedCompletion() async throws {
             let pending = PendingCallbacks()

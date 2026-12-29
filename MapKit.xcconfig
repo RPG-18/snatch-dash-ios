@@ -1,0 +1,3 @@
+OTHER_LDFLAGS = $(inherited) -ObjC
+YANDEX_MAPKIT_API_KEY =
+#include? "MapKit.local.xcconfig"

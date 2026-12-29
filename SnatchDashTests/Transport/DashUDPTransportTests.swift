@@ -262,7 +262,9 @@ private actor BlockingRecordingSender: DashDatagramSending {
         firstSendReleased = released
     }
 
-    func send(_ data: Data, host: String, port: UInt16) async throws {
+    func send(
+        _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult {
         guard !closed else {
             throw DashTransportError.closed
         }
@@ -293,7 +295,9 @@ private actor BlockingRecordingSender: DashDatagramSending {
         guard !closed else {
             throw DashTransportError.closed
         }
+        guard codecGeneration?.isValid != false else { return .obsoleteCodecGeneration }
         datagrams.append(RecordedDatagram(data: data, host: host, port: port))
+        return .sent
     }
 
     func close() async {
@@ -339,7 +343,9 @@ private enum TestTransportError: Error {
 private actor AlwaysFailingSender: DashDatagramSending {
     private var closed = false
 
-    func send(_ data: Data, host: String, port: UInt16) async throws {
+    func send(
+        _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult {
         throw TestTransportError.sendFailed
     }
 

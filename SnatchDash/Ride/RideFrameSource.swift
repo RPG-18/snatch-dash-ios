@@ -5,15 +5,7 @@ import Foundation
 import os
 
 final class RideFrameSource: Sendable {
-    private struct Sample: Sendable {
-        let speed: Double
-        let expires: Duration
-        let reducedAccuracy: Bool
-    }
-
     private struct State: Sendable {
-        var latestTimestamp: Date?
-        var sample: Sample?
         var ended = false
         #if DEBUG
             var streamLabel: String?
@@ -24,9 +16,11 @@ final class RideFrameSource: Sendable {
     private let id = UUID()
     private let timing: DashTiming
     private let start: Duration
+    let navigation: RideNavigation
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(timing: DashTiming = .continuous) {
+    init(navigation: RideNavigation, timing: DashTiming = .continuous) {
+        self.navigation = navigation
         self.timing = timing
         start = timing.now()
     }
@@ -37,29 +31,12 @@ final class RideFrameSource: Sendable {
             codecRecoveryAllowed: { self.state.withLock { !$0.ended } }, draw: draw)
     }
 
-    func update(speed: Double, timestamp: Date, reducedAccuracy: Bool) -> Bool {
-        guard speed.isFinite, speed >= 0 else { return false }
-        return state.withLock {
-            let wallDate = timing.date()
-            let age = wallDate.timeIntervalSince(timestamp)
-            guard (0...5).contains(age) else { return false }
-            // A rollback can put the old watermark in the future; start ordering from this fresh fix.
-            if let latest = $0.latestTimestamp, latest <= wallDate, timestamp <= latest { return false }
-            $0.latestTimestamp = timestamp
-            $0.sample = Sample(
-                speed: speed, expires: timing.now() + .seconds(5 - age), reducedAccuracy: reducedAccuracy)
-            return true
-        }
+    func position(at instant: Duration) -> RideNavigation.Position? {
+        guard state.withLock({ !$0.ended }) else { return nil }
+        return navigation.presentation(at: instant).position
     }
 
-    func clearSpeed() { state.withLock { $0.sample = nil } }
-
-    func end() {
-        state.withLock {
-            $0.ended = true
-            $0.sample = nil
-        }
-    }
+    func end() { state.withLock { $0.ended = true } }
 
     #if DEBUG
         func bind(streamID: UUID) {
@@ -71,13 +48,7 @@ final class RideFrameSource: Sendable {
         }
     #endif
 
-    private func currentSpeed() -> Double {
-        let now = timing.now()
-        return state.withLock {
-            guard let sample = $0.sample, sample.expires >= now else { return 0 }
-            return sample.speed
-        }
-    }
+    private func currentSpeed() -> Double { position(at: timing.now())?.sample.speed ?? 0 }
 
     private func draw(_ buffer: CVPixelBuffer, _: Duration) throws -> Bool {
         let now = timing.now()
@@ -89,11 +60,11 @@ final class RideFrameSource: Sendable {
         }
         guard !snapshot.ended else { return false }
         let speed: String
-        if let sample = snapshot.sample, sample.expires >= now {
-            let kmh = sample.speed * 3.6
+        if let position = navigation.presentation(at: now).position, let value = position.sample.speed {
+            let kmh = value * 3.6
             speed =
                 kmh.isFinite
-                ? "\(sample.reducedAccuracy ? "≈" : "")\(String(format: "%.0f", kmh == 0 ? 0 : kmh)) км/ч"
+                ? "\(position.reducedAccuracy ? "≈" : "")\(String(format: "%.0f", kmh == 0 ? 0 : kmh)) км/ч"
                 : "— км/ч"
         } else {
             speed = "— км/ч"

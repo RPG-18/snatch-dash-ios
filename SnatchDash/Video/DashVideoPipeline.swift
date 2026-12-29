@@ -28,6 +28,7 @@ import os
         case encoderRequested(softwareOnly: Bool)
         case encoderSelected(hardwareAccelerated: Bool?)
         case backgroundSample(AcceptanceBackgroundStage, tickDelay: Duration? = nil)
+        case missedTicks(first: Duration, profile: DashVideoProfile, count: Int, observed: Duration)
         case profileRequested(fps: Int, bitrate: Int, ptsMs: Int64)
         case format(profileIDC: Int, levelIDC: Int, width: Int, height: Int)
         case sample(Sample)
@@ -206,6 +207,14 @@ import os
 /// One producer and one ordered consumer belong to a single session run.
 /// The encoder owns the finite input/output slots until the consumer acknowledges them.
 actor DashVideoPipeline {
+    private struct TickPlan {
+        var deadline: Duration
+        let profile: DashVideoProfile
+        var missed = false
+
+        func isOverdue(at now: Duration) -> Bool { now - deadline >= profile.interval }
+    }
+
     private struct Run {
         let id: UUID
         let source: DashFrameSource
@@ -214,6 +223,7 @@ actor DashVideoPipeline {
         var origin: Duration?
         var lastPresentationTime: Duration?
         var motion = DashVideoMotion()
+        var pendingTick: TickPlan?
         var configuration: Data?
         var codecGeneration: DashCodecGeneration?
         var needsKeyFrame = true
@@ -314,7 +324,8 @@ actor DashVideoPipeline {
             draw = source.draw
         #endif
         let frameSource = DashFrameSource(
-            id: source.id, speed: source.speed, codecRecoveryAllowed: recoveryAllowed, draw: draw)
+            id: source.id, speed: source.speed, codecRecoveryAllowed: recoveryAllowed, schedule: source.schedule,
+            sceneGeneration: source.sceneGeneration, draw: draw)
         let encoder = encoderFactory()
         run = Run(id: id, source: frameSource, encoder: encoder, epoch: epoch, recoveryLifetime: recoveryLifetime)
         #if DEBUG && os(iOS)
@@ -360,10 +371,19 @@ actor DashVideoPipeline {
             try check(id: id)
             try await current.encoder.prepare()
             try check(id: id)
+            if let schedule = current.source.schedule {
+                stage = "frameSourceStart"
+                try schedule.start()
+            }
             stage = "projectionStart"
             try await destination.start()
             try check(id: id)
-            run?.origin = timing.now()
+            let origin = timing.now()
+            run?.origin = origin
+            if let schedule = current.source.schedule, var active = run {
+                active.pendingTick = planTick(for: &active, schedule: schedule, now: origin)
+                run = active
+            }
             #if DEBUG && os(iOS)
                 run?.acceptance?.emit(.started)
             #endif
@@ -414,7 +434,7 @@ actor DashVideoPipeline {
         #if DEBUG && os(iOS)
             run?.acceptance?.resume()
         #endif
-        guard state == .running else { return }
+        guard state == .running, preparation == nil else { return }
         schedulerRevision &+= 1
         let revision = schedulerRevision
         guard let id = run?.id else { return }
@@ -422,14 +442,50 @@ actor DashVideoPipeline {
         previous?.cancel()
         await previous?.value
         guard run?.id == id, schedulerRevision == revision, state == .running else { return }
+        if run?.source.schedule == nil {
+            // A source without render lead can produce immediately on resume.
+            if let current = run { accountMissedTicks(in: current, through: timing.now()) }
+            run?.pendingTick = nil
+        } else if run?.lastPresentationTime != nil {
+            run?.pendingTick?.missed = true
+        }
         producer = Task { await self.produce(id: id, revision: revision) }
     }
 
+    private func planTick(for current: inout Run, schedule: DashFrameSchedule?, now: Duration) -> TickPlan {
+        guard schedule != nil else {
+            return current.pendingTick ?? TickPlan(deadline: now, profile: current.motion.profile)
+        }
+        if let pending = current.pendingTick, !pending.isOverdue(at: now) { return pending }
+        let profile = current.motion.update(speed: current.source.speed(), now: now)
+        let missed = accountMissedTicks(in: current, through: now)
+        return TickPlan(deadline: now + profile.interval, profile: profile, missed: missed)
+    }
+
+    @discardableResult
+    private func accountMissedTicks(
+        in current: Run, through boundary: Duration, reservingLatest: Bool = false
+    ) -> Bool {
+        guard let tick = current.pendingTick, tick.deadline <= boundary else { return false }
+        let count = Int((boundary - tick.deadline) / tick.profile.interval) + (reservingLatest ? 0 : 1)
+        guard count > 0 else { return false }
+        current.source.schedule?.reportSkippedTicks(count, profile: tick.profile)
+        #if DEBUG && os(iOS)
+            current.acceptance?.emit(
+                .missedTicks(first: tick.deadline, profile: tick.profile, count: count, observed: boundary))
+        #endif
+        return true
+    }
+
     private func produce(id: UUID, revision: UInt64) async {
-        var deadline = timing.now()
         do {
-            while run?.id == id, schedulerRevision == revision, !Task.isCancelled {
-                let remaining = deadline - timing.now()
+            while var planned = run, planned.id == id, schedulerRevision == revision, !Task.isCancelled {
+                let schedule = planned.source.schedule
+                var tick = planTick(for: &planned, schedule: schedule, now: timing.now())
+                planned.pendingTick = tick
+                run = planned
+                try await schedule?.prepare(timing, tick.deadline, tick.profile)
+                let remaining = tick.deadline - timing.now()
                 if remaining > .zero { try await timing.sleep(remaining) }
                 try check(id: id)
                 guard schedulerRevision == revision, var current = run,
@@ -437,32 +493,47 @@ actor DashVideoPipeline {
                 else { return }
                 let now = timing.now()
                 let profile = current.motion.update(speed: current.source.speed(), now: now)
+                if schedule != nil, tick.isOverdue(at: now) {
+                    accountMissedTicks(in: current, through: now)
+                    current.pendingTick = TickPlan(deadline: now + profile.interval, profile: profile, missed: true)
+                    run = current
+                    continue
+                }
                 let presentationTime = now - origin
                 if let previous = current.lastPresentationTime, presentationTime < previous + .milliseconds(1) {
                     // RTP preserves milliseconds, not nanoseconds. Wait rather than
                     // fabricate PTS or submit two frames with the same wire timestamp.
-                    deadline = origin + previous + .milliseconds(1)
+                    tick.deadline = origin + previous + .milliseconds(1)
+                    current.pendingTick = tick
+                    run = current
                     continue
+                }
+                if schedule == nil, tick.isOverdue(at: now) {
+                    accountMissedTicks(in: current, through: now, reservingLatest: true)
                 }
                 current.lastPresentationTime = presentationTime
                 #if DEBUG && os(iOS)
-                    current.acceptance?.emit(.backgroundSample(.frameTick, tickDelay: max(.zero, now - deadline)))
+                    current.acceptance?.emit(.backgroundSample(.frameTick, tickDelay: max(.zero, now - tick.deadline)))
                     current.acceptance?.request(profile, pts: presentationTime, now: now)
                 #endif
+                // The selected tick belongs to beginTick/finishTick even if submission is still in flight.
+                let base = schedule == nil ? now : tick.deadline
+                current.pendingTick = TickPlan(deadline: base + profile.interval, profile: profile)
                 run = current
-                let reserved = try await current.encoder.submit(
-                    source: current.source, presentationTime: presentationTime,
-                    profile: profile, epoch: current.epoch)
+                let reserved: Bool
+                do {
+                    schedule?.beginTick(profile, tick.missed)
+                    defer { finishTick(id: id, schedule: schedule) }
+                    reserved = try await current.encoder.submit(
+                        source: current.source, presentationTime: presentationTime,
+                        profile: profile, epoch: current.epoch)
+                }
                 guard run?.id == id, schedulerRevision == revision else { return }
                 #if DEBUG && os(iOS)
                     if run?.acceptance != nil { run?.acceptance?.submitted(reserved, now: timing.now()) }
                 #else
                     _ = reserved
                 #endif
-                let next = now + profile.interval
-                let finished = timing.now()
-                // Missed ticks are skipped, never replayed after a slow draw/encode.
-                deadline = next > finished ? next : finished + profile.interval
             }
         } catch {
             guard ownsLiveRun(id), schedulerRevision == revision else { return }
@@ -470,6 +541,16 @@ actor DashVideoPipeline {
                 run?.acceptance?.emit(.diagnosticFailure(stage: "produce", error: error))
             #endif
             beginTeardown(failure: error.localizedDescription)
+        }
+    }
+
+    private func finishTick(id: UUID, schedule: DashFrameSchedule?) {
+        schedule?.finishTick()
+        // Resume joins this producer before reading its plan, including when submission was cancelled.
+        guard let current = run, current.id == id, let next = current.pendingTick else { return }
+        let finished = timing.now()
+        if accountMissedTicks(in: current, through: finished) {
+            run?.pendingTick = TickPlan(deadline: finished + next.profile.interval, profile: next.profile, missed: true)
         }
     }
 
@@ -550,10 +631,11 @@ actor DashVideoPipeline {
     /// Invalidate synchronously, then finish from an independent cleanup task. A failing
     /// producer/consumer must return rather than await the cleanup that joins that task.
     private func beginTeardown(failure: String?) {
-        #if DEBUG && os(iOS)
-            run?.acceptance?.flush()
-        #endif
         guard let current = run else { return }
+        accountMissedTicks(in: current, through: timing.now())
+        #if DEBUG && os(iOS)
+            if var acceptance = current.acceptance { acceptance.flush() }
+        #endif
         current.recoveryLifetime?.withLock { $0 = false }
         current.codecGeneration?.invalidate()
         run = nil
@@ -578,11 +660,18 @@ actor DashVideoPipeline {
             await producing?.value
             await consuming?.value
             if preparing != nil { await self.destination.stop() }
+            let sourceFailure: String?
+            do {
+                try await current.source.schedule?.stop()
+                sourceFailure = nil
+            } catch {
+                sourceFailure = error.localizedDescription
+            }
             #if DEBUG && os(iOS)
                 (current.encoder as? DashVideoEncoder)?.setAcceptanceSink(nil)
-                current.acceptance?.emit(.ended(failed: failure != nil))
+                current.acceptance?.emit(.ended(failed: failure != nil || sourceFailure != nil))
             #endif
-            await self.finishedTeardown(failure: failure)
+            await self.finishedTeardown(failure: failure ?? sourceFailure)
         }
     }
 

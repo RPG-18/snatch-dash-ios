@@ -128,7 +128,7 @@ private final class TestKeySequence: @unchecked Sendable {
     }
 }
 
-private struct TestRSAKeyPair {
+struct TestRSAKeyPair {
     let privateKey: SecKey
     let modulus: Data
     let exponent: Data

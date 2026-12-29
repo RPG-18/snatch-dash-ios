@@ -41,6 +41,9 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     private var hasOutput = false
     private var lastPresentationTime: CMTime?
     private var codecGeneration = DashCodecGeneration()
+    private var sceneGeneration: DashCodecGeneration?
+    private var compositeGeneration: DashCodecGeneration?
+    private var keyedGeneration: DashCodecGeneration?
     private var recovery = Recovery.available
 
     private enum Recovery {
@@ -54,6 +57,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
 
     private struct Slot {
         let epoch: UInt64
+        let generation: DashCodecGeneration
         var completion: Completion?
         var delivered = false
     }
@@ -152,7 +156,10 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                 guard let buffer else {
                     throw DashVideoError.invalidOutput("pixel pool returned no buffer")
                 }
-                guard try source.draw(buffer, presentationTime) else { return false }
+                let generation = self.generation(for: source.sceneGeneration?())
+                guard generation.isValid, try source.draw(buffer, presentationTime), generation.isValid else {
+                    return false
+                }
                 try cancellation.check()
                 if self.bitrate != profile.bitrate {
                     try self.setProperty(kVTCompressionPropertyKey_AverageBitRate, value: profile.bitrate as CFNumber)
@@ -161,10 +168,10 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                 let id = self.nextID
                 self.nextID += 1
                 // Reserve before invoking VT: its handler can run before encodeFrame returns.
-                self.slots[id] = Slot(epoch: epoch)
+                self.slots[id] = Slot(epoch: epoch, generation: generation)
                 self.deliveryOrder.append(id)
-                let properties: CFDictionary? =
-                    self.hasOutput ? nil : [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+                let forceKeyFrame = self.keyedGeneration !== generation
+                let properties = forceKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
                 let recoveryAllowed = source.codecRecoveryAllowed
                 var flags: VTEncodeInfoFlags = []
                 let encodeStatus = self.encodeFrame(session, buffer, timestamp, properties, &flags) {
@@ -314,11 +321,12 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
     private func complete(id: UInt64, result: CallbackResult, recoveryAllowed: (@Sendable () -> Bool)?) {
         guard !closed, let slot = slots[id], slot.completion == nil, !slot.delivered else { return }
         do {
+            // Scene revocation discards the frame, not errors from the still-current VT session.
             if try recoverIfNeeded(result.status, operation: "compression callback", allowed: recoveryAllowed) {
                 return
             }
             try Self.requireSuccess(result.status, "compression callback")
-            if result.flags.contains(.frameDropped) {
+            if !slot.generation.isValid || result.flags.contains(.frameDropped) {
                 finish(id: id, completion: .dropped)
             } else if let sample = result.sample {
                 let frame = try AVCOutput.frame(from: sample)
@@ -368,6 +376,7 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
             return true
         }
         codecGeneration = DashCodecGeneration()
+        compositeGeneration = nil
         recordRecovery(operation, status, .succeeded)
         return true
     }
@@ -386,6 +395,15 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
         #endif
     }
 
+    private func generation(for scene: DashCodecGeneration?) -> DashCodecGeneration {
+        guard let scene else { return codecGeneration }
+        if sceneGeneration === scene, let compositeGeneration { return compositeGeneration }
+        let generation = DashCodecGeneration(codec: codecGeneration, scene: scene)
+        sceneGeneration = scene
+        compositeGeneration = generation
+        return generation
+    }
+
     private func finish(id: UInt64, completion: Completion) {
         guard slots[id]?.completion == nil, slots[id]?.delivered == false else { return }
         slots[id]?.completion = completion
@@ -395,9 +413,17 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
             case .dropped:
                 slots.removeValue(forKey: first)
             case .frame(let frame):
+                guard slot.generation.isValid else {
+                    slots.removeValue(forKey: first)
+                    continue
+                }
                 guard hasOutput || frame.accessUnit.isKeyFrame else {
                     shutdown(throwing: DashVideoError.invalidOutput("first encoded frame is not IDR"))
                     return
+                }
+                guard keyedGeneration === slot.generation || frame.accessUnit.isKeyFrame else {
+                    slots.removeValue(forKey: first)
+                    continue
                 }
                 slots[first]?.delivered = true
                 // The stream already owns the immutable frame; do not retain a second copy in the slot.
@@ -405,10 +431,12 @@ final class DashVideoEncoder: DashVideoEncoding, @unchecked Sendable {
                 let result = continuation.yield(
                     DashEncodedFrame(
                         id: first, epoch: slot.epoch, configuration: frame.configuration,
-                        accessUnit: frame.accessUnit, codecGeneration: codecGeneration)
+                        accessUnit: frame.accessUnit, codecGeneration: slot.generation)
                 )
                 switch result {
-                case .enqueued: hasOutput = true
+                case .enqueued:
+                    hasOutput = true
+                    keyedGeneration = slot.generation
                 case .dropped:
                     shutdown(throwing: DashVideoError.invalidOutput("encoded output bridge overflow"))
                     return

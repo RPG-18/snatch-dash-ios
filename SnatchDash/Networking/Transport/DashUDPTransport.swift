@@ -1,9 +1,15 @@
 import Foundation
 
 protocol K1GTransport: Sendable {
-    func send(_ data: Data) async throws
+    func send(_ data: Data, guidanceLifetime: DashCodecGeneration?) async throws -> DashDatagramSendResult
     func receive() async throws -> DashDatagram
     func close() async
+}
+
+extension K1GTransport {
+    func send(_ data: Data) async throws {
+        _ = try await send(data, guidanceLifetime: nil)
+    }
 }
 
 actor DashUDPTransport: K1GTransport {
@@ -77,19 +83,20 @@ actor DashUDPTransport: K1GTransport {
         nextSequence = initialSequence
     }
 
-    func send(_ data: Data) async throws {
-        let cancellation = DashSendCancellation<Void>()
-        try await withTaskCancellationHandler {
+    func send(_ data: Data, guidanceLifetime: DashCodecGeneration?) async throws -> DashDatagramSendResult {
+        let cancellation = DashSendCancellation<DashDatagramSendResult>()
+        return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             guard !isClosed else {
                 throw DashTransportError.closed
             }
 
-            try await withCheckedThrowingContinuation { continuation in
+            return try await withCheckedThrowingContinuation { continuation in
                 cancellation.installCompletion(continuation)
                 pendingSends.append(
                     PendingControlSend(
                         data: data,
+                        guidanceLifetime: guidanceLifetime,
                         cancellation: cancellation
                     )
                 )
@@ -150,16 +157,19 @@ actor DashUDPTransport: K1GTransport {
                 try await transmitter.send(
                     packet,
                     host: link.broadcast,
-                    port: controlRemotePort
+                    port: controlRemotePort,
+                    codecGeneration: pending.guidanceLifetime
                 )
             }
             pending.cancellation.install {
                 operation.cancel()
             }
             do {
-                try await operation.value
-                nextSequence &+= 1
-                pending.cancellation.resume(returning: ())
+                let result = try await operation.value
+                if result == .sent {
+                    nextSequence &+= 1
+                }
+                pending.cancellation.resume(returning: result)
             } catch {
                 if pending.cancellation.isCancelled || error is CancellationError {
                     pending.cancellation.resume(throwing: CancellationError())
@@ -198,5 +208,6 @@ actor DashUDPTransport: K1GTransport {
 
 private struct PendingControlSend {
     let data: Data
-    let cancellation: DashSendCancellation<Void>
+    let guidanceLifetime: DashCodecGeneration?
+    let cancellation: DashSendCancellation<DashDatagramSendResult>
 }

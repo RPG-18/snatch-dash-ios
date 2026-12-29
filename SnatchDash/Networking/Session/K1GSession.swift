@@ -65,6 +65,7 @@ actor K1GSession: DashSessionService {
     private enum RequestValidity: Sendable {
         case always
         case projectionStart(UUID)
+        case guidance(DashCodecGeneration, owner: UUID? = nil)
         case media(epoch: UInt64, artwork: UInt64?, playback: UInt64?)
     }
 
@@ -94,7 +95,7 @@ actor K1GSession: DashSessionService {
 
     private struct ProjectionStartSend {
         let operationID: UUID
-        let task: Task<Void, any Error>
+        let task: Task<DashDatagramSendResult, any Error>
     }
 
     private struct ProjectionStopOperation {
@@ -139,8 +140,10 @@ actor K1GSession: DashSessionService {
     private var peer: String?
     private var lastReceiveAt: Duration?
 
-    private var route: K1GRouteSnapshot?
-    private var navigation: K1GNavigationSnapshot?
+    private var guidance: K1GGuidanceFeed?
+    private var displayedOwner: UUID?
+    private var clearPolicy: K1GClearPolicy
+    private var clearPermission: DashCodecGeneration?
     private var media: K1GMediaSnapshot?
     private var call: K1GCallSnapshot?
     private var sentCaller: String?
@@ -151,7 +154,7 @@ actor K1GSession: DashSessionService {
     private var pendingArtwork: PendingArtwork?
     private var deferredPlayback: DeferredPlayback?
     private var lastArtworkCompletion: Duration?
-    private var activeMediaSend: Task<Void, Error>?
+    private var activeMediaSend: Task<DashDatagramSendResult, Error>?
     private var activeMediaSendID: UUID?
     private var activeProjectionStartSend: ProjectionStartSend?
 
@@ -188,6 +191,7 @@ actor K1GSession: DashSessionService {
         transport: any K1GTransport,
         link: DashLink,
         timing: DashTiming = .continuous,
+        clearPolicy: K1GClearPolicy = .init(),
         rtpFactory: @escaping K1GRTPFactory = { link, peer in
             let socket = try await UDPDatagramSocket.open(interfaceIndex: link.interfaceIndex)
             return RTPStream(
@@ -204,6 +208,7 @@ actor K1GSession: DashSessionService {
         self.transport = transport
         self.link = link
         self.timing = timing
+        self.clearPolicy = clearPolicy.forNewSession()
         self.rtpFactory = rtpFactory
         auth = K1GAuth(ssid: ssid)
 
@@ -257,8 +262,8 @@ actor K1GSession: DashSessionService {
             guard let peer else {
                 throw K1GSessionError.protocolFailure("Authentication completed without a peer address.")
             }
-            let destination = route?.title ?? ""
-            try await sendScript(K1GScripts.enterNavMode(destinationName: destination))
+            try await sendScript(K1GScripts.enterNavMode())
+            try await sendGuidance(projectionOn: false)
             guard acceptingCommands else { throw K1GSessionError.closed }
 
             setState(.ready(peer: peer))
@@ -483,16 +488,7 @@ actor K1GSession: DashSessionService {
         eventContinuation.yield(.projectionStopped)
     }
 
-    func updateRoute(_ snapshot: K1GRouteSnapshot?) async {
-        route = snapshot
-        if snapshot == nil {
-            navigation = nil
-        }
-    }
-
-    func updateNavigation(_ snapshot: K1GNavigationSnapshot?) async {
-        navigation = snapshot
-    }
+    func setGuidanceFeed(_ feed: K1GGuidanceFeed?) { guidance = feed }
 
     func updateMedia(_ snapshot: K1GMediaSnapshot?, requireProjection: Bool = false) async {
         if requireProjection {
@@ -818,12 +814,23 @@ actor K1GSession: DashSessionService {
             #else
                 let isHeartbeat = false
             #endif
-            try await sendPacket(packet, validity: request.validity, isHeartbeat: isHeartbeat)
+            let result = try await sendPacket(packet, validity: request.validity, isHeartbeat: isHeartbeat)
+            guard result == .sent else {
+                await completeSkipped(request)
+                return
+            }
             #if DEBUG && os(iOS)
                 if acceptanceArtwork != nil {
                     recordAcceptanceArtworkSend(request)
                 }
             #endif
+            switch request.command {
+            case .routeCard:
+                if case .guidance(_, let owner) = request.validity { displayedOwner = owner }
+            case .emptyGuidanceTitle:
+                displayedOwner = nil
+            default: break
+            }
             if let response = request.authResponse {
                 try? auth.markKeySent(response)
             }
@@ -846,28 +853,41 @@ actor K1GSession: DashSessionService {
     }
 
     private func completeSkipped(_ request: WriterRequest) async {
-        if acceptingCommands, case .media = request.validity {
-            await request.receipt?.succeed()
-        } else {
-            await request.receipt?.fail(.closed)
+        if acceptingCommands {
+            switch request.validity {
+            case .media, .guidance:
+                await request.receipt?.succeed()
+                return
+            default: break
+            }
         }
+        await request.receipt?.fail(.closed)
     }
 
-    private func sendDatagram(_ packet: Data, isHeartbeat: Bool) async throws {
+    private func sendDatagram(
+        _ packet: Data, isHeartbeat: Bool, guidanceLifetime: DashCodecGeneration? = nil
+    ) async throws -> DashDatagramSendResult {
         #if DEBUG && os(iOS)
             let audit = acceptanceWire
             let ticket = audit?.ticket()
         #endif
-        try await transport.send(packet)
+        let result = try await transport.send(packet, guidanceLifetime: guidanceLifetime)
         #if DEBUG && os(iOS)
-            if let ticket { audit?.count(isHeartbeat ? .heartbeatTX : .controlTX, ticket: ticket) }
+            if result == .sent, let ticket {
+                audit?.count(isHeartbeat ? .heartbeatTX : .controlTX, ticket: ticket)
+            }
         #endif
+        return result
     }
 
-    private func sendPacket(_ packet: Data, validity: RequestValidity, isHeartbeat: Bool) async throws {
+    private func sendPacket(
+        _ packet: Data, validity: RequestValidity, isHeartbeat: Bool
+    ) async throws -> DashDatagramSendResult {
         switch validity {
         case .always:
-            try await sendDatagram(packet, isHeartbeat: isHeartbeat)
+            return try await sendDatagram(packet, isHeartbeat: isHeartbeat)
+        case .guidance(let lifetime, _):
+            return try await sendDatagram(packet, isHeartbeat: isHeartbeat, guidanceLifetime: lifetime)
         case .projectionStart(let operationID):
             let operation = Task {
                 try await self.sendDatagram(packet, isHeartbeat: isHeartbeat)
@@ -876,8 +896,9 @@ actor K1GSession: DashSessionService {
                 operationID: operationID,
                 task: operation
             )
+            let result: DashDatagramSendResult
             do {
-                try await operation.value
+                result = try await operation.value
             } catch {
                 if activeProjectionStartSend?.operationID == operationID {
                     activeProjectionStartSend = nil
@@ -893,6 +914,7 @@ actor K1GSession: DashSessionService {
             guard !operation.isCancelled, isCurrent(validity) else {
                 throw CancellationError()
             }
+            return result
         case .media:
             let id = UUID()
             let operation = Task {
@@ -900,8 +922,9 @@ actor K1GSession: DashSessionService {
             }
             activeMediaSend = operation
             activeMediaSendID = id
+            let result: DashDatagramSendResult
             do {
-                try await operation.value
+                result = try await operation.value
             } catch {
                 let wasInvalidated = operation.isCancelled
                 if activeMediaSendID == id {
@@ -917,6 +940,7 @@ actor K1GSession: DashSessionService {
                 activeMediaSend = nil
                 activeMediaSendID = nil
             }
+            return result
         }
     }
 
@@ -1011,6 +1035,8 @@ actor K1GSession: DashSessionService {
             return !writerStopped
         case .projectionStart(let operationID):
             return !writerStopped && projectionStartOperation?.id == operationID
+        case .guidance(let lifetime, _):
+            return acceptingCommands && lifetime.isValid
         case .media(let epoch, let artwork, let playback):
             return isCurrentMedia(epoch: epoch, artwork: artwork, playback: playback)
         }
@@ -1077,13 +1103,32 @@ actor K1GSession: DashSessionService {
         }
     }
 
-    private func sendPeriodicCards() async throws {
-        let routeSnapshot = route
-        let navigationSnapshot = navigation
-        try await sendControl(.routeCard(routeCard(from: routeSnapshot, projectionOn: true)))
-        if routeSnapshot != nil, let navigationSnapshot {
-            try await sendControl(.activeNav(activeNav(from: navigationSnapshot)))
+    private func sendGuidance(projectionOn: Bool) async throws {
+        if let snapshot = guidance?.snapshot(at: timing.date()) {
+            let validity = RequestValidity.guidance(snapshot.lifetime, owner: snapshot.bindingOwner)
+            if isCurrent(validity) {
+                try await sendControl(
+                    .routeCard(routeCard(from: snapshot, projectionOn: projectionOn)), validity: validity)
+                if isCurrent(validity) {
+                    try await sendControl(
+                        .activeNav(activeNav(from: snapshot.navigation, projectionOn: projectionOn)), validity: validity
+                    )
+                    if isCurrent(validity) { return }
+                }
+            }
         }
+        try await sendGuidanceClearIfNeeded()
+    }
+
+    private func sendGuidanceClearIfNeeded() async throws {
+        guard let owner = displayedOwner, acceptingCommands,
+            let lifetime = guidance?.clearLifetime(for: owner, permission: clearPermission)
+        else { return }
+        try await sendControl(.emptyGuidanceTitle, validity: .guidance(lifetime, owner: owner))
+    }
+
+    private func sendPeriodicCards() async throws {
+        try await sendGuidance(projectionOn: true)
         if let call {
             try await sendControl(.callNotify(call.callerName))
             sentCaller = call.callerName
@@ -1215,32 +1260,27 @@ actor K1GSession: DashSessionService {
         writerWaiter = nil
     }
 
-    private func routeCard(
-        from snapshot: K1GRouteSnapshot?,
-        projectionOn: Bool
-    ) -> K1GRouteCard {
-        guard let snapshot else {
-            return K1GRouteCard(title: "", projectionOn: projectionOn)
-        }
+    private func routeCard(from snapshot: K1GGuidanceSnapshot, projectionOn: Bool) -> K1GRouteCard {
+        let navigation = snapshot.navigation
         return K1GRouteCard(
             title: snapshot.title,
             projectionOn: projectionOn,
-            maneuver: snapshot.maneuver,
-            primaryUnit: snapshot.primaryUnit,
-            totalDistance: snapshot.totalDistance,
-            totalUnit: snapshot.totalUnit,
+            maneuver: navigation.maneuver,
+            primaryUnit: navigation.primaryUnit,
+            totalDistance: navigation.totalDistance,
+            totalUnit: navigation.totalUnit,
             etaHHMM: snapshot.etaHHMM
         )
     }
 
-    private func activeNav(from snapshot: K1GNavigationSnapshot) -> K1GActiveNav {
+    private func activeNav(from snapshot: K1GNavigationSnapshot, projectionOn: Bool) -> K1GActiveNav {
         K1GActiveNav(
             maneuver: snapshot.maneuver,
             primaryDistance: snapshot.primaryDistance,
             primaryUnit: snapshot.primaryUnit,
             totalDistance: snapshot.totalDistance,
             totalUnit: snapshot.totalUnit,
-            projectionOn: true
+            projectionOn: projectionOn
         )
     }
 
@@ -1392,6 +1432,9 @@ actor K1GSession: DashSessionService {
             case .rejected:
                 authRejectCount += 1
                 auth.reset()
+                clearPolicy = clearPolicy.forNewSession()
+                clearPermission?.invalidate()
+                clearPermission = nil
                 if authRejectCount <= Self.maximumAuthRejects {
                     try await sendControl(.authRequest)
                 } else {
@@ -1416,11 +1459,23 @@ actor K1GSession: DashSessionService {
             eventContinuation.yield(.button(code))
         case .identity(let sub, let cipher):
             let plaintext = try? auth.decryptIdentity(cipher)
+            updateClearPermission(subtype: sub, plaintext: plaintext, source: source)
             eventContinuation.yield(.identity(sub: sub, plaintext: plaintext))
         case .telemetry(let sub, let value):
             eventContinuation.yield(.telemetry(sub: sub, value: value))
         case .unknown:
             break
+        }
+    }
+
+    private func updateClearPermission(subtype: UInt8, plaintext: Data?, source: String) {
+        guard authenticated, auth.confirmed, source == peer else { return }
+        clearPolicy.observe(subtype: subtype, value: plaintext)
+        if clearPolicy.allowsEmptyTitle {
+            if clearPermission == nil { clearPermission = DashCodecGeneration() }
+        } else {
+            clearPermission?.invalidate()
+            clearPermission = nil
         }
     }
 

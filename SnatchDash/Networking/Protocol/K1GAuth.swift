@@ -42,7 +42,7 @@ struct K1GAuth: Sendable {
     private var exponent: Data?
     private var pendingResponse: K1GAuthKeyResponse?
     private var keySent = false
-    private var confirmed = false
+    private(set) var confirmed = false
     private var attempt: UInt64 = 0
 
     var successEligibleAttempt: UInt64? {

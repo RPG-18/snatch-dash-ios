@@ -16,13 +16,18 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Точный SSID", text: $model.ssid)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("dashSSID")
-                    SecureField("Пароль (пусто для открытой сети)", text: $model.password)
-                        .textContentType(.password)
-                        .accessibilityIdentifier("dashPassword")
+                    if model.usesDiagnosticStand {
+                        Label("Без физического дэша", systemImage: "testtube.2")
+                            .accessibilityIdentifier("dashStand")
+                    } else {
+                        TextField("Точный SSID", text: $model.ssid)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("dashSSID")
+                        SecureField("Пароль (пусто для открытой сети)", text: $model.password)
+                            .textContentType(.password)
+                            .accessibilityIdentifier("dashPassword")
+                    }
                     if model.canConnect {
                         Button("Подключить", systemImage: "wifi") { model.connect() }
                             .accessibilityIdentifier("dashConnect")
@@ -40,11 +45,15 @@ struct ContentView: View {
                         .accessibilityIdentifier("dashDisconnect")
                     }
                 } header: {
-                    Text("Wi-Fi дэша")
+                    Text(model.usesDiagnosticStand ? "Локальный стенд" : "Wi-Fi дэша")
                 } footer: {
-                    Text(
-                        "После готовности K1G SSID и пароль сохраняются в Keychain этого iPhone. Отключение не удаляет сохранённую Wi-Fi-сеть."
-                    )
+                    if model.usesDiagnosticStand {
+                        Text("Маршрут и геопозиция тестовые. Сетевой обмен и внешнее изображение не проверяются.")
+                    } else {
+                        Text(
+                            "После готовности K1G SSID и пароль сохраняются в Keychain этого iPhone. Отключение не удаляет сохранённую Wi-Fi-сеть."
+                        )
+                    }
                     if let notice = model.credentialNotice {
                         Text(notice)
                             .foregroundStyle(.red)
@@ -52,10 +61,13 @@ struct ContentView: View {
                     }
                 }
                 Section("Состояние") {
-                    Text(model.snapshot.message)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("dashStatus")
-                    if model.snapshot.phase == .ready {
+                    Text(
+                        model.usesDiagnosticStand && model.snapshot.phase == .ready
+                            ? "Стенд готов" : model.snapshot.message
+                    )
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("dashStatus")
+                    if model.snapshot.phase == .ready, !model.usesDiagnosticStand {
                         Label("Управляющий протокол готов", systemImage: "checkmark.circle")
                     }
                     Text(model.videoStatus)

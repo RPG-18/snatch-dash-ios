@@ -77,6 +77,9 @@ enum K1GCodec {
                 tlv(0x06, 0x0D, 0xAA),
             ])
 
+        case .emptyGuidanceTitle:
+            return try packet(tlv(0x05, 0x01, 0x00))
+
         case .nowPlaying, .mediaActive, .mediaPlayback, .albumArtMarker, .albumArtChunk, .callNotify, .callClear:
             return try encodeMedia(command)
 

@@ -75,11 +75,15 @@ struct RTPStreamTests {
         await newStream.close()
     }
 
-    @Test func codecReplacementDropsQueuedOldFramesAndSendsFreshParametersBeforeIDR() async {
+    @Test(arguments: [false, true])
+    func codecOrSceneReplacementDropsQueuedOldFramesAndSendsFreshParametersBeforeIDR(_ replaceScene: Bool) async {
         let sender = ControlledRTPSender(blockFirstPacket: true)
         let stream = makeStream(sender: sender)
-        let old = DashCodecGeneration()
-        let fresh = DashCodecGeneration()
+        let codec = DashCodecGeneration()
+        let oldScene = DashCodecGeneration()
+        let old = DashCodecGeneration(codec: codec, scene: oldScene)
+        let fresh = DashCodecGeneration(
+            codec: replaceScene ? codec : DashCodecGeneration(), scene: DashCodecGeneration())
         let sps = Data([0x67, 0x42, 0, 0x15])
         let pps = Data([0x68, 0x01])
         let idr = Data([0x65, 0x55])
@@ -95,7 +99,7 @@ struct RTPStreamTests {
                 ) == .accepted)
         }
 
-        old.invalidate()
+        if replaceScene { oldScene.invalidate() } else { codec.invalidate() }
         await stream.updateCodecConfiguration(annexB(sps, pps))
         #expect(
             await stream.enqueue(

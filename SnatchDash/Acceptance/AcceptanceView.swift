@@ -14,7 +14,12 @@
 
         var body: some View {
             Form {
-                if run.isSimulator {
+                if run.stand != nil {
+                    Section {
+                        Label(
+                            "Локальный стенд: аппаратный результат недоступен", systemImage: "exclamationmark.triangle")
+                    }
+                } else if run.isSimulator {
                     Section {
                         Label("Симулятор: аппаратный результат недоступен", systemImage: "exclamationmark.triangle")
                     }
@@ -206,9 +211,7 @@
                     stimuli
                 }
                 if criterion.isLock {
-                    RideSection(ride: run.ride, canStart: run.canStartRide(with: model.snapshot)) {
-                        run.startRide(with: model.snapshot)
-                    }
+                    AcceptanceRideControls(run: run, snapshot: model.snapshot)
                     Section {
                         Button("Блокирую", systemImage: "lock") { run.lockMarker(with: model.snapshot) }
                             .disabled(!run.canMarkLock(with: model.snapshot))

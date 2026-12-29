@@ -37,3 +37,7 @@ task:
 
 lsp:
   formatOnWrite: false
+
+# REA is opt-in: start OMP with --only-mcp=pencil,rea when needed.
+mcp:
+  allowedServers: [pencil]

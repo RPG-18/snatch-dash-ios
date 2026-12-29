@@ -9,8 +9,10 @@ import VideoToolbox
 private struct LoopbackControlTX: DashDatagramSending {
     let socket: UDPDatagramSocket
     let destination: UInt16
-    func send(_ data: Data, host: String, port: UInt16) async throws {
-        try await socket.send(data, host: "127.0.0.1", port: destination)
+    func send(
+        _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult {
+        try await socket.send(data, host: "127.0.0.1", port: destination, codecGeneration: codecGeneration)
     }
     func close() async { await socket.close() }
 }
