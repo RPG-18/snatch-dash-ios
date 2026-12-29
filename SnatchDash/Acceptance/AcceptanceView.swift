@@ -14,7 +14,12 @@
 
         var body: some View {
             Form {
-                if run.isSimulator {
+                if run.stand != nil {
+                    Section {
+                        Label(
+                            "Локальный стенд: аппаратный результат недоступен", systemImage: "exclamationmark.triangle")
+                    }
+                } else if run.isSimulator {
                     Section {
                         Label("Симулятор: аппаратный результат недоступен", systemImage: "exclamationmark.triangle")
                     }

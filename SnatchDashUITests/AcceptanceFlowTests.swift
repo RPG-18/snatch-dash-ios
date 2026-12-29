@@ -69,6 +69,56 @@
             add(screenshot)
         }
 
+        @MainActor func testStandCancelsArrivesAndExportsNonHardwareRun() throws {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchEnvironment["SNATCHDASH_UI_TEST_RUN_ID"] = UUID().uuidString
+            app.launchArguments = ["--ride-diagnostic-stand"]
+            app.launch()
+            XCTAssertTrue(element("dashStand", in: app).waitForExistence(timeout: 10))
+            try tap("dashConnect", in: app)
+            XCTAssertTrue(app.staticTexts["Стенд готов"].waitForExistence(timeout: 10))
+            try tap("dashAcceptance", in: app)
+            try tap("acceptanceNew", in: app)
+            try tap("acceptanceStart", in: app)
+            try openAttempt(element("video-pipeline/6.3", in: app), in: app)
+            try tap("dashRideStart", in: app)
+
+            try tap("standRouteRight", in: app)
+            try tap("acceptanceRoute-0", in: app)
+            try tap("acceptanceCancelGuidance", in: app)
+            XCTAssertTrue(app.staticTexts["Ведение отменено"].waitForExistence(timeout: 10))
+            try tap("standRouteLeft", in: app)
+            try tap("acceptanceRoute-0", in: app)
+            try tap("standApproach", in: app)
+            try tap("standArrival", in: app)
+            let arrived = app.staticTexts["Прибытие подтверждено"]
+            try reveal(arrived, in: app)
+            XCTAssertTrue(arrived.waitForExistence(timeout: 10))
+
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Stand arrival"
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+            try tap("dashRideStop", in: app)
+            app.navigationBars.buttons.firstMatch.tap()
+            try tap("acceptanceFinish", in: app)
+            XCTAssertTrue(element("acceptanceNew", in: app).waitForExistence(timeout: 10))
+            try tap("acceptanceHistoryRun", in: app)
+            let report = app.staticTexts.containing(
+                NSPredicate(format: "label CONTAINS %@", "Локальный стенд: без дэша, Wi-Fi/K1G")
+            ).firstMatch
+            XCTAssertTrue(report.waitForExistence(timeout: 10))
+            try tap("acceptanceShareHistory", in: app)
+            XCTAssertTrue(app.buttons["header.closeButton"].waitForExistence(timeout: 10))
+        }
+
+        @MainActor private func tap(_ identifier: String, in app: XCUIApplication) throws {
+            let item = element(identifier, in: app)
+            try reveal(item, in: app)
+            item.tap()
+        }
+
         @MainActor private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
             app.descendants(matching: .any).matching(identifier: identifier).firstMatch
         }

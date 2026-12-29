@@ -40,6 +40,7 @@
 
         @ObservationIgnored private let connection: DashConnection
         @ObservationIgnored let ride: DashRide
+        @ObservationIgnored let stand: RideDiagnosticStand?
         @ObservationIgnored private let journalRoot: URL
         @ObservationIgnored private var recorder: AcceptanceRecorder?
         @ObservationIgnored private var probe: Task<Void, Never>?
@@ -51,10 +52,15 @@
             Task { await self?.storageFailed() }
         }
 
-        init(connection: DashConnection, ride: DashRide, journalRoot: URL = AcceptanceJournal.defaultRoot) {
+        init(
+            connection: DashConnection, ride: DashRide, journalRoot: URL = AcceptanceJournal.defaultRoot,
+            stand: RideDiagnosticStand? = nil
+        ) {
             self.connection = connection
             self.ride = ride
-            self.journalRoot = journalRoot
+            self.stand = stand
+            self.journalRoot =
+                stand == nil ? journalRoot : journalRoot.appending(path: "Stand", directoryHint: .isDirectory)
             _ = AcceptanceJournal.elapsedMilliseconds(at: .now)
         }
 
@@ -74,7 +80,7 @@
             error = nil
             let environment = AcceptanceEvent.Details.Environment(
                 dashModel: trimmed(model), dashFirmware: trimmed(firmware), sim: sim.rawValue,
-                conditions: trimmed(conditions))
+                conditions: trimmed(conditions), isStand: stand != nil)
             do {
                 try await journal.start(
                     .init(runID: id, event: AcceptanceJournal.startedEvent, details: .init(environment: environment)))

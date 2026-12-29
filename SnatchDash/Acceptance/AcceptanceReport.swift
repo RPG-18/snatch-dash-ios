@@ -24,6 +24,10 @@
                     "- SIM: \(safe(env.sim)); условия: \(safe(env.conditions))",
                 ]
             }
+            if evaluation.environment?.isStand == true {
+                lines.append(
+                    "- Локальный стенд: без дэша, Wi-Fi/K1G и внешнего дисплея. Аппаратный результат недоступен.")
+            }
             if snapshot.hasEvidenceLoss { lines.append("- Потеря свидетельств: положительный вердикт недоступен.") }
             for criterion in AcceptanceCriterion.allCases {
                 let attempts = evaluation.attempts(for: criterion)

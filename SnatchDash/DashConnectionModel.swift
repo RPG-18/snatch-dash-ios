@@ -27,16 +27,52 @@ final class DashConnectionModel {
         @ObservationIgnored let acceptance: AcceptanceRunModel
     #endif
 
-    init(
-        connection: DashConnection = DashConnection(services: .live()),
-        credentials: DashCredentials = DashCredentials()
-    ) {
-        self.connection = connection
+    init(connection supplied: DashConnection? = nil, credentials: DashCredentials = DashCredentials()) {
         self.credentials = credentials
-        ride = DashRide(connection: connection, mapDirectory: URL.documentsDirectory.appending(path: "maps"))
+        let mapDirectory = URL.documentsDirectory.appending(path: "maps")
         #if DEBUG
-            acceptance = AcceptanceRunModel(connection: connection, ride: ride)
+            let standRequested = ProcessInfo.processInfo.arguments.contains("--ride-diagnostic-stand")
+            let stand = supplied == nil && standRequested ? RideDiagnosticStand() : nil
+            let connection =
+                supplied ?? (stand == nil ? DashConnection(services: .live()) : RideDiagnosticStand.connection())
+            self.connection = connection
+            if let stand {
+                ride = DashRide(
+                    connection: connection, makeLocation: { stand },
+                    makeNavigation: { RideNavigation(voiceObserver: $0, provider: RideDiagnosticStand.routes) })
+            } else {
+                ride = DashRide(connection: connection, mapDirectory: mapDirectory)
+            }
+            acceptance = AcceptanceRunModel(connection: connection, ride: ride, stand: stand)
+            if stand != nil {
+                ssid = RideDiagnosticStand.name
+            } else {
+                loadCredentials()
+            }
+        #else
+            let connection = supplied ?? DashConnection(services: .live())
+            self.connection = connection
+            ride = DashRide(connection: connection, mapDirectory: mapDirectory)
+            loadCredentials()
         #endif
+        observation = Task { [weak self, connection] in
+            let updates = await connection.updates()
+            for await value in updates {
+                guard !Task.isCancelled, let self else { break }
+                self.consume(value)
+            }
+        }
+    }
+
+    var usesDiagnosticStand: Bool {
+        #if DEBUG
+            acceptance.stand != nil
+        #else
+            false
+        #endif
+    }
+
+    private func loadCredentials() {
         do {
             if let saved = try credentials.load() {
                 ssid = saved.ssid
@@ -46,13 +82,6 @@ final class DashConnectionModel {
             }
         } catch {
             credentialNotice = Self.credentialError(error)
-        }
-        observation = Task { [weak self, connection] in
-            let updates = await connection.updates()
-            for await value in updates {
-                guard !Task.isCancelled, let self else { break }
-                self.consume(value)
-            }
         }
     }
 
@@ -106,6 +135,7 @@ final class DashConnectionModel {
         }
         guard value.phase == .ready else { return }
         self.pendingConnection = nil
+        guard !usesDiagnosticStand else { return }
         do {
             try credentials.save(pendingConnection.credentials)
             hasSavedCredentials = true

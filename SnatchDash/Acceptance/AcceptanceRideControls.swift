@@ -11,20 +11,27 @@
         @State private var longitude = ""
         @State private var guidance = RideNavigation.Guidance.idle
         @State private var message: String?
+        @State private var standGoal: GeoPoint?
 
         var body: some View {
             if run.ride.phase == .idle {
                 Section("Диагностическая поездка") {
-                    Toggle("Карта PMTiles", isOn: $map)
-                        .accessibilityIdentifier("acceptanceRideMap")
-                    Toggle("Проверить очистку карточки K1G", isOn: $probeClear)
-                        .accessibilityIdentifier("acceptanceRideClearProbe")
-                    Text("Эксперимент: пустое название без манёвра и ETA. Проверьте результат на приборке")
-                        .foregroundStyle(.secondary)
+                    if run.stand != nil {
+                        Text("Тестовая поездка: маршрут и положение задаются вручную; голос и кодирование штатные.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Карта PMTiles", isOn: $map)
+                            .accessibilityIdentifier("acceptanceRideMap")
+                        Toggle("Проверить очистку карточки K1G", isOn: $probeClear)
+                            .accessibilityIdentifier("acceptanceRideClearProbe")
+                        Text("Эксперимент: пустое название без манёвра и ETA. Проверьте результат на приборке")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             RideSection(ride: run.ride, canStart: run.canStartRide(with: snapshot)) {
                 message = nil
+                standGoal = nil
                 run.startRide(with: snapshot, map: map, probeClear: probeClear)
             }
             if run.ride.phase == .active { routeControls }
@@ -32,9 +39,13 @@
 
         private var routeControls: some View {
             Section("Диагностический маршрут") {
-                TextField("Широта цели", text: $latitude).keyboardType(.numbersAndPunctuation)
-                TextField("Долгота цели", text: $longitude).keyboardType(.numbersAndPunctuation)
-                Button("Запросить варианты") { requestRoutes() }
+                if let stand = run.stand {
+                    standControls(stand)
+                } else {
+                    TextField("Широта цели", text: $latitude).keyboardType(.numbersAndPunctuation)
+                    TextField("Долгота цели", text: $longitude).keyboardType(.numbersAndPunctuation)
+                    Button("Запросить варианты") { requestRoutes() }
+                }
                 switch guidance {
                 case .awaitingPosition: ProgressView("Ожидание геопозиции")
                 case .requesting, .preparing, .rerouting: ProgressView("Подготовка маршрута")
@@ -53,6 +64,7 @@
                                 .foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityIdentifier("acceptanceRoute-\(index)")
                     }
                     .id(choices.request)
                 case .following: Text("Ведение активно")
@@ -70,6 +82,7 @@
                         run.ride.navigate(.cancel)
                         message = "Ведение отменено"
                     }
+                    .accessibilityIdentifier("acceptanceCancelGuidance")
                 }
                 if let message { Text(message).foregroundStyle(.secondary) }
             }
@@ -80,6 +93,27 @@
                     if case .arrived = update { message = "Прибытие подтверждено" }
                 }
             }
+        }
+
+        @ViewBuilder
+        private func standControls(_ stand: RideDiagnosticStand) -> some View {
+            Button("Запросить путь направо") { requestStandRoute(to: RideDiagnosticStand.right) }
+                .accessibilityIdentifier("standRouteRight")
+            Button("Запросить путь налево") { requestStandRoute(to: RideDiagnosticStand.left) }
+                .accessibilityIdentifier("standRouteLeft")
+            Button("Положение: старт") { stand.move(to: RideDiagnosticStand.origin) }
+            Button("Положение: перед поворотом") { stand.move(to: RideDiagnosticStand.approach) }
+                .accessibilityIdentifier("standApproach")
+            if let standGoal, guidance.mode == .following {
+                Button("Положение: финиш") { stand.move(to: standGoal) }
+                    .accessibilityIdentifier("standArrival")
+            }
+        }
+
+        private func requestStandRoute(to goal: GeoPoint) {
+            standGoal = goal
+            message = nil
+            run.ride.navigate(.setDestination(goal))
         }
 
         private func requestRoutes() {

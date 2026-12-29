@@ -16,12 +16,16 @@
                 let hardwareModel: String
                 let osVersion: String
                 let isSimulator: Bool
+                let isStand: Bool?
                 let dashModel: String
                 let dashFirmware: String
                 let sim: String
                 let conditions: String
 
-                init(dashModel: String, dashFirmware: String, sim: String = "unknown", conditions: String = "") {
+                init(
+                    dashModel: String, dashFirmware: String, sim: String = "unknown", conditions: String = "",
+                    isStand: Bool? = nil
+                ) {
                     let bundle = Bundle.main
                     appVersion =
                         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -39,6 +43,7 @@
                     self.dashFirmware = dashFirmware
                     self.sim = sim
                     self.conditions = conditions
+                    self.isStand = isStand
                 }
 
                 private static func readHardwareModel() -> String {
