@@ -1034,10 +1034,12 @@ struct DashConnectionVideoTests {
             }
         }
 
-        @MainActor @Test func cancellationWhileJoiningDiagnosticCloseWithdrawsReplacement() async throws {
+        @MainActor @Test(arguments: [false, true])
+        func cancellationWhileJoiningDiagnosticCloseWithdrawsReplacement(loseSession: Bool) async throws {
             try await withDiagnosticProjection(encoderFactory: { DashVideoEncoder() }) { test, request in
                 let connection = test.connection
                 let renderer = BindingProbe(source: source())
+                var sleeps = test.clock.sleeps.makeAsyncIterator()
                 var held = test.harness.heldEnqueues.makeAsyncIterator()
                 var stops = test.harness.stops.makeAsyncIterator()
                 await test.harness.holdNextEnqueue()
@@ -1052,10 +1054,28 @@ struct DashConnectionVideoTests {
                 #expect(await connection.requestsProjection(replacement.id))
                 #expect(await test.harness.projectionStarts == 1)
                 start.cancel()
+                if loseSession {
+                    await test.harness.loseSession()
+                    do {
+                        _ = try await test.snapshot { $0.phase == .recovering }
+                    } catch {
+                        await test.harness.releaseEnqueue()
+                        throw error
+                    }
+                }
                 await test.harness.releaseEnqueue()
                 await #expect(throws: CancellationError.self) { try await start.value }
                 #expect(!(await connection.requestsProjection(replacement.id)))
-                #expect(await connection.currentSnapshot().videoState == .stopped)
+
+                if loseSession {
+                    try await test.waitForSleep(.seconds(1), from: &sleeps)
+                    test.clock.advance(.seconds(1))
+                    try await test.waitForSleep(.milliseconds(1500), from: &sleeps)
+                    test.clock.advance(.milliseconds(1500))
+                    _ = try await test.snapshot { $0.phase == .ready }
+                    try await test.waitForSleep(.seconds(1), from: &sleeps)
+                }
+                try await test.expectControlWithoutVideo(expectedStarts: 1)
 
                 var frames = test.harness.frames.makeAsyncIterator()
                 try await connection.startProjection(source: source())

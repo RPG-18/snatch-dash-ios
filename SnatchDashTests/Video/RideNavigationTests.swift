@@ -498,12 +498,14 @@ import ThorMapKit
         #expect(RideNavigation.isArrival(remaining: remaining, distanceToGoal: distanceToGoal) == arrived)
     }
 
-    @Test func falseEndpointProjectionAndDepartureDoNotFinishTwice() async throws {
+    @Test(arguments: [0.0, 0.0005])
+    func falseEndpointProjectionAndDepartureDoNotFinishTwice(goalLatitude: Double) async throws {
         let clock = ConnectionTestClock()
         let provider = RouteProbe()
         let navigation = makeNavigation(clock, provider)
         let origin = GeoPoint(latitude: 0, longitude: 0)
         let goal = GeoPoint(latitude: 0, longitude: 0.001)
+        let requestedGoal = GeoPoint(latitude: goalLatitude, longitude: goal.longitude)
         var voice = await navigation.voiceEvents().makeAsyncIterator()
         let route = try #require(
             RideRoute(
@@ -513,8 +515,9 @@ import ThorMapKit
         await navigation.start()
         var updates = await navigation.guidanceUpdates().makeAsyncIterator()
         await navigation.receive(.measurement(measured(origin, time: .zero), reducedAccuracy: false))
-        await navigation.receive(.command(.setDestination(goal)))
+        await navigation.receive(.command(.setDestination(requestedGoal)))
         let call = try #require(await calls.next())
+        #expect(call.goal == requestedGoal)
         await provider.succeed(call.id, with: [route])
         await navigation.receive(.command(.select(request: try await choices(from: &updates).request, index: 0)))
         _ = try await following(from: &updates)
@@ -531,6 +534,7 @@ import ThorMapKit
         clock.advance(.seconds(1))
 
         await navigation.receive(.measurement(measured(goal, time: clock.timing.now()), reducedAccuracy: false))
+        try #require(navigation.presentation(at: clock.timing.now()).mode == .freeRide)
         #expect(await updates.next()?.mode == .arrived)
         #expect(await updates.next()?.mode == .freeRide)
         #expect(navigation.dashGuidance(at: clock.timing.date()) == nil)

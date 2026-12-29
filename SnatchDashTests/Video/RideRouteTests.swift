@@ -24,17 +24,30 @@ import ThorMapKit
         for (segment, fraction) in [(0, 1.0), (1, 0.0)] {
             let entry = RideRoute.Section(
                 segment: segment, fraction: fraction, endSegment: 2, turn: .enterRoundabout, roadName: nil,
-                roundaboutExit: 1)
+                roundaboutExit: nil)
             let route = try #require(
                 RideRoute(
                     geometry: points, sections: [initial, entry, exit, noArc], traffic: [], providerMeters: 500,
                     secondsWithTraffic: 150))
             #expect(route.maneuvers.prefix(2).map(\.clockwise) == [clockwise, clockwise])
+            #expect(route.maneuvers.prefix(2).map(\.roundaboutExit) == [1, 1])
+            let cue = RideVoiceCue.Content.turn(
+                .now, .enterRoundabout, roundaboutExit: route.maneuvers[0].roundaboutExit)
+            let russianPhrase = "Сейчас, въезжайте на круг, затем съезжайте на съезде номер 1"
+            #expect(RideVoicePhrase.text(for: cue, russian: true) == russianPhrase)
+            #expect(RideVoicePhrase.text(for: cue, russian: false) == "Now, enter the roundabout and take exit 1")
             #expect(route.maneuvers.prefix(2).map(\.dashGlyph) == [glyph, glyph])
             #expect(route.maneuvers[0].coordinate == points[1])
             #expect(route.maneuvers[0].metersAlongRoute == route.cumulativeMeters[1])
             #expect(route.maneuvers[2].clockwise == nil)
         }
+    }
+
+    @Test(arguments: [nil, 0, -1] as [Int?])
+    func roundaboutEntryWithoutPositiveExitUsesGenericPhrase(exit: Int?) {
+        let cue = RideVoiceCue.Content.turn(.now, .enterRoundabout, roundaboutExit: exit)
+        #expect(RideVoicePhrase.text(for: cue, russian: true) == "Сейчас, въезжайте на круг")
+        #expect(RideVoicePhrase.text(for: cue, russian: false) == "Now, enter the roundabout")
     }
 
     @Test func preservesGeometryAndTrafficAndUsesSectionFractionsForTurns() throws {

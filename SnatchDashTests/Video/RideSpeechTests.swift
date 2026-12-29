@@ -7,6 +7,33 @@ import ThorMapKit
 
 @MainActor
 @Suite struct RideSpeechTests {
+    @Test func staleCompletionCannotDeactivateReplacementAtSameAddress() throws {
+        let gate = RideSpeechCompletionGate()
+        let utterance = NSObject()
+        let other = NSObject()
+        defer { withExtendedLifetime((utterance, other)) {} }
+        let id = ObjectIdentifier(utterance)
+
+        gate.begin(id)
+        let stale = try #require(gate.token(for: id))
+        #expect(gate.cancel())
+
+        gate.begin(id)
+        let replacement = try #require(gate.token(for: id))
+        #expect(gate.token(for: ObjectIdentifier(other)) == nil)
+        #expect(!gate.finish(stale))
+        #expect(gate.token(for: id) == replacement)
+        #expect(gate.finish(replacement))
+        #expect(!gate.finish(replacement))
+
+        gate.begin(id)
+        let cancelled = try #require(gate.token(for: id))
+        #expect(gate.cancel())
+        #expect(gate.token(for: id) == nil)
+        #expect(!gate.finish(cancelled))
+        #expect(!gate.cancel())
+    }
+
     @Test(arguments: [false, true])
     func foregroundRecoveryDropsStaleSpeechWithoutUnpausingAnOrdinaryInterruption(_ lateSuspension: Bool) {
         let cue = RideVoiceCue(context: .arrival(UUID()), content: .arrived)

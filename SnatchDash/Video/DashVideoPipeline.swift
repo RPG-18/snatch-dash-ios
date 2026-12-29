@@ -463,9 +463,12 @@ actor DashVideoPipeline {
     }
 
     @discardableResult
-    private func accountMissedTicks(in current: Run, through boundary: Duration) -> Bool {
+    private func accountMissedTicks(
+        in current: Run, through boundary: Duration, reservingLatest: Bool = false
+    ) -> Bool {
         guard let tick = current.pendingTick, tick.deadline <= boundary else { return false }
-        let count = Int((boundary - tick.deadline) / tick.profile.interval) + 1
+        let count = Int((boundary - tick.deadline) / tick.profile.interval) + (reservingLatest ? 0 : 1)
+        guard count > 0 else { return false }
         current.source.schedule?.reportSkippedTicks(count, profile: tick.profile)
         #if DEBUG && os(iOS)
             current.acceptance?.emit(
@@ -504,6 +507,9 @@ actor DashVideoPipeline {
                     current.pendingTick = tick
                     run = current
                     continue
+                }
+                if schedule == nil, tick.isOverdue(at: now) {
+                    accountMissedTicks(in: current, through: now, reservingLatest: true)
                 }
                 current.lastPresentationTime = presentationTime
                 #if DEBUG && os(iOS)

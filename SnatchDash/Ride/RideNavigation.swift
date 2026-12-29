@@ -350,10 +350,10 @@ actor RideNavigation {
     }
 
     private func checkArrival(_ position: Position, progress: RideRouteTracker.Progress) {
-        guard let destination else { return }
+        guard let endpoint = tracker?.route.geometry.last else { return }
         let coordinate = position.sample.coordinate
         let current = GeoPoint(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        let distance = RideRoute.distance(current, destination)
+        let distance = RideRoute.distance(current, endpoint)
         guard Self.isArrival(remaining: progress.metersRemaining, distanceToGoal: distance) else { return }
         invalidateRequest()
         revokeRoute()

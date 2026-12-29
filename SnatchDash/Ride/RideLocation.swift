@@ -64,8 +64,7 @@ final class RideLocation: NSObject, RideLocationProviding, CLLocationManagerDele
     }
 
     private let manager = CLLocationManager()
-    private var receipt: (wall: Date, monotonic: Duration)?
-    private var latest: (wall: Date, monotonic: Duration)?
+    private var latestMeasurement: Duration?
     // Wall-clock corrections can replay any fix in this ride, not only the most recent ones.
     private var acceptedFixes: Set<AcceptedFix> = []
     var onEvent: (@MainActor (RideLocationEvent) -> Void)?
@@ -114,19 +113,6 @@ final class RideLocation: NSObject, RideLocationProviding, CLLocationManagerDele
         #if DEBUG
             onEvent?(.locationCallback)
         #endif
-        if let receipt {
-            let elapsed: Duration = now - receipt.monotonic
-            let parts = elapsed.components
-            let elapsedSeconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-            if abs(wall.timeIntervalSince(receipt.wall) - elapsedSeconds) >= 1 || latest.map({ $0.wall > wall }) == true
-            {
-                // A wall-clock correction changes date ordering but not the last delivered monotonic instant.
-                latest?.wall = .distantPast
-                self.receipt = (wall, now)
-            }
-        } else {
-            receipt = (wall, now)
-        }
         for location in locations {
             guard let onEvent else { break }
             let timestamp = location.timestamp
@@ -136,9 +122,9 @@ final class RideLocation: NSObject, RideLocationProviding, CLLocationManagerDele
                 location.horizontalAccuracy.isFinite, location.horizontalAccuracy >= 0
             else { continue }
             let measuredAt = now - .seconds(age)
-            if let latest, timestamp <= latest.wall || measuredAt <= latest.monotonic { continue }
+            if let latestMeasurement, measuredAt <= latestMeasurement { continue }
             guard acceptedFixes.insert(AcceptedFix(location, at: timestamp)).inserted else { continue }
-            latest = (timestamp, measuredAt)
+            latestMeasurement = measuredAt
             let speed = Self.validMeasurement(location.speed)
             let course = (0..<360).contains(location.course) ? location.course : nil
             onEvent(

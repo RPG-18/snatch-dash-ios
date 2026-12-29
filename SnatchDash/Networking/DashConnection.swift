@@ -67,7 +67,10 @@ actor DashConnection {
     private var retries = 0
     private var recoveryDeadline: Duration?
     private let encoderFactory: DashVideoEncoderFactory
-    private var videoSource: DashFrameSource?
+    private var videoIntentRevision: UInt64 = 0
+    private var videoSource: DashFrameSource? {
+        didSet { videoIntentRevision &+= 1 }
+    }
     private var deferredVideoStart = false
     private var videoPipeline: DashVideoPipeline?
     private var videoRevision: UInt64 = 0
@@ -161,6 +164,7 @@ actor DashConnection {
         let token = generation
         let owner = sessionID
         videoSource = source
+        let intent = videoIntentRevision
         deferredVideoStart = false
         #if DEBUG && os(iOS)
             if let live = acceptanceLive, live.renderer.source.id != source.id {
@@ -171,13 +175,13 @@ actor DashConnection {
             if let retiring = acceptanceVideoClosing {
                 await retiring.value
                 if acceptanceVideoClosing == retiring { acceptanceVideoClosing = nil }
+                if Task.isCancelled {
+                    withdrawProjectionIntent(generation: token, revision: intent)
+                    throw CancellationError()
+                }
                 guard desired, generation == token, sessionID == owner, sessionFailure == nil,
                     snapshot.phase == .ready, videoSource?.id == source.id
                 else { throw CancellationError() }
-                if Task.isCancelled {
-                    videoSource = nil
-                    throw CancellationError()
-                }
             }
         #endif
         let pipeline: DashVideoPipeline
@@ -220,10 +224,14 @@ actor DashConnection {
             // Await directly: caller cancellation reaches the pipeline's preparation handler.
             try await pipeline.start(source: source)
         } catch {
+            if Task.isCancelled {
+                withdrawProjectionIntent(generation: token, revision: intent)
+                throw CancellationError()
+            }
             if generation == token, videoSource?.id == source.id, sessionID != owner || sessionFailure != nil {
                 throw CancellationError()
             }
-            if generation == token, sessionID == owner, videoSource?.id == source.id,
+            if generation == token, sessionID == owner, videoIntentRevision == intent,
                 error is CancellationError
             {
                 videoSource = nil
@@ -233,6 +241,10 @@ actor DashConnection {
         guard desired, generation == token, sessionID == owner,
             videoPipeline === pipeline, videoSource?.id == source.id
         else { throw CancellationError() }
+    }
+
+    private func withdrawProjectionIntent(generation token: UInt64, revision: UInt64) {
+        if generation == token, videoIntentRevision == revision { videoSource = nil }
     }
 
     /// Retains a prepared ride source if the same connection is still being recovered.

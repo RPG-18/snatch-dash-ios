@@ -462,6 +462,63 @@ struct DashVideoPipelineTests {
         await pipeline.stop()
     }
 
+    #if DEBUG && os(iOS)
+        @Test(arguments: [(999, 0), (1000, 1), (1550, 2)])
+        func controlLateWakeReportsMissesBeforeResume(_ scenario: (Int, Int)) async throws {
+            let (wakeMs, skipped) = scenario
+            let wake = Duration.milliseconds(wakeMs)
+            let clock = ConnectionTestClock()
+            let encoder = PipelineTestEncoder()
+            let sink = PipelineTestDestination()
+            let pipeline = DashVideoPipeline(
+                destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+            let facts = OSAllocatedUnfairLock(initialState: [AcceptanceVideoFact]())
+            await pipeline.setAcceptanceDiagnostics(bind: { _ in }) { _, fact in facts.withLock { $0.append(fact) } }
+
+            var submissions = encoder.submissions.makeAsyncIterator()
+            var sleeps = clock.sleeps.makeAsyncIterator()
+            try await pipeline.start(source: source())
+            let first = try #require(await submissions.next())
+            #expect(first.presentationTime == .zero && first.accepted)
+            try #require(await sleeps.next() == .milliseconds(500))
+
+            clock.advance(wake)
+            let late = try #require(await submissions.next())
+            #expect(late.presentationTime == wake && late.accepted)
+            #expect(late.epoch == first.epoch)
+
+            let log = facts.withLock { $0 }
+            let batches = log.indices.filter { if case .missedTicks = log[$0] { true } else { false } }
+            let frames = log.indices.filter {
+                if case .backgroundSample(.frameTick, _) = log[$0] { true } else { false }
+            }
+            #expect(frames.count == 2)
+            #expect(batches.count == (skipped > 0 ? 1 : 0))
+            if skipped > 0, let batch = batches.first, frames.count == 2,
+                case .missedTicks(let deadline, let profile, let count, let observed) = log[batch]
+            {
+                #expect(frames[0] < batch && batch < frames[1])
+                #expect(deadline == .milliseconds(500))
+                #expect(profile == .idle && count == skipped)
+                #expect(observed == wake)
+            }
+
+            await encoder.acknowledge(first.id)
+            try #require(await sleeps.next() == .milliseconds(500))
+            await pipeline.resume()
+            try #require(await sleeps.next() == .milliseconds(1))
+            clock.advance(.milliseconds(1))
+            let resumed = try #require(await submissions.next())
+            #expect(resumed.presentationTime == wake + .milliseconds(1) && resumed.accepted)
+            #expect(resumed.epoch != late.epoch)
+            let finalBatchCount = facts.withLock {
+                $0.count { if case .missedTicks = $0 { true } else { false } }
+            }
+            #expect(finalBatchCount == batches.count)
+            await pipeline.stop()
+        }
+    #endif
+
     @Test func resumeWaitsForNaturalKeyFrameAfterDiscardingReferenceOutput() async throws {
         let clock = ConnectionTestClock()
         let encoder = PipelineTestEncoder()

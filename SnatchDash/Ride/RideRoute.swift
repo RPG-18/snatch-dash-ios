@@ -38,7 +38,7 @@ struct RideRoute: Sendable {
         let coordinate: GeoPoint
         let metersAlongRoute: Double
         var clockwise: Bool?
-        let roundaboutExit: Int?
+        var roundaboutExit: Int?
     }
 
     let geometry: [GeoPoint]
@@ -90,7 +90,12 @@ struct RideRoute: Sendable {
             case .leaveRoundabout:
                 let last = fraction == 0 ? index - 1 : index
                 direction = Self.clockwise(geometry, from: entry?.segment ?? preceding, endSegment: last)
-                if let entry { maneuvers[entry.index].clockwise = direction }
+                if let entry {
+                    maneuvers[entry.index].clockwise = direction
+                    if maneuvers[entry.index].roundaboutExit == nil {
+                        maneuvers[entry.index].roundaboutExit = section.roundaboutExit
+                    }
+                }
                 entry = nil
             default:
                 direction = nil

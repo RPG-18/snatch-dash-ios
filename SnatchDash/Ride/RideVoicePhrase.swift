@@ -34,6 +34,11 @@ enum RideVoicePhrase {
     ]
 
     private static func turnText(_ turn: RideRoute.Turn, _ exit: Int?, _ russian: Bool) -> String {
+        if turn == .enterRoundabout, let exit, exit > 0 {
+            return russian
+                ? "въезжайте на круг, затем съезжайте на съезде номер \(exit)"
+                : "enter the roundabout and take exit \(exit)"
+        }
         if turn == .leaveRoundabout, let exit, exit > 0 {
             return russian ? "съезжайте с круга на съезде номер \(exit)" : "take exit \(exit) from the roundabout"
         }

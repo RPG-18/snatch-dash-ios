@@ -129,10 +129,39 @@ final class RideSpeechSession {
     }
 }
 
+final class RideSpeechCompletionGate: Sendable {
+    private let current = OSAllocatedUnfairLock<(id: ObjectIdentifier, token: UUID)?>(initialState: nil)
+
+    func begin(_ id: ObjectIdentifier) {
+        let token = UUID()
+        current.withLock { $0 = (id, token) }
+    }
+
+    func token(for id: ObjectIdentifier) -> UUID? {
+        current.withLock { $0?.id == id ? $0?.token : nil }
+    }
+
+    func finish(_ token: UUID) -> Bool {
+        current.withLock {
+            guard $0?.token == token else { return false }
+            $0 = nil
+            return true
+        }
+    }
+
+    func cancel() -> Bool {
+        current.withLock {
+            guard $0 != nil else { return false }
+            $0 = nil
+            return true
+        }
+    }
+}
+
 @MainActor
 private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
-    private var utterance: ObjectIdentifier?
+    private nonisolated let completions = RideSpeechCompletionGate()
     private var active = false
     private static let log = Logger(subsystem: "io.github.rpg18.snatchdash", category: "ride-speech")
 
@@ -153,19 +182,18 @@ private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynt
             Self.log.error("Could not activate navigation speech")
             return false
         }
-        if utterance != nil { synthesizer.stopSpeaking(at: .immediate) }
+        if completions.cancel() { synthesizer.stopSpeaking(at: .immediate) }
         let language = Locale.preferredLanguages.first ?? "en"
         let russian = Locale(identifier: language).language.languageCode?.identifier == "ru"
         let announcement = AVSpeechUtterance(string: RideVoicePhrase.text(for: content, russian: russian))
         announcement.voice = AVSpeechSynthesisVoice(language: russian ? "ru-RU" : "en-US")
-        utterance = ObjectIdentifier(announcement)
+        completions.begin(ObjectIdentifier(announcement))
         synthesizer.speak(announcement)
         return true
     }
 
     func stop() {
-        if utterance != nil { synthesizer.stopSpeaking(at: .immediate) }
-        utterance = nil
+        if completions.cancel() { synthesizer.stopSpeaking(at: .immediate) }
         deactivate()
     }
 
@@ -178,9 +206,10 @@ private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynt
     }
 
     private nonisolated func complete(_ identifier: ObjectIdentifier) {
+        // Resolve the playback before the delegate returns and the utterance address can be reused.
+        guard let token = completions.token(for: identifier) else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.utterance == identifier else { return }
-            self.utterance = nil
+            guard let self, self.completions.finish(token) else { return }
             self.deactivate()
         }
     }

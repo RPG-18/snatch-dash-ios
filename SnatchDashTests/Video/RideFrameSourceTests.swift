@@ -144,6 +144,21 @@ import Testing
         #expect(samples.map(\.measuredAt) == [.seconds(10), .milliseconds(10_250)])
     }
 
+    @MainActor @Test func subsecondCorrectionAllowsFreshFixAtSameWallTime() {
+        let location = RideLocation()
+        let wall = Date(timeIntervalSince1970: 100)
+        let old = fix(at: wall, latitude: 51)
+        var samples: [RideLocationSample] = []
+        location.onEvent = { if case .sample(let sample) = $0 { samples.append(sample) } }
+
+        location.receive([old], wall: wall, now: .seconds(10))
+        location.receive(
+            [old, fix(at: wall, latitude: 52), fix(at: wall, latitude: 53)], wall: wall, now: .milliseconds(10_500))
+
+        #expect(samples.map(\.coordinate.latitude) == [51, 52])
+        #expect(samples.map(\.measuredAt) == [.seconds(10), .milliseconds(10_500)])
+    }
+
     @MainActor @Test func locationClockCorrectionRejectsReplayAndAcceptsFreshFixes() {
         let location = RideLocation()
         let before = Date(timeIntervalSince1970: 100)
