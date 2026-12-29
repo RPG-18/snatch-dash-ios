@@ -1,5 +1,4 @@
 import CoreVideo
-import CryptoKit
 import Foundation
 import ThorMapKit
 import os
@@ -15,6 +14,7 @@ final class RideMapSource: Sendable {
 
     let rejectedArchives: Bool
     private let store: MapStore
+    private let lease: MapAccess.Lease
     private let camera: MapCamera
     private let renderer: MapRenderer
     private let diagnostics: RideMapDiagnostics
@@ -24,21 +24,59 @@ final class RideMapSource: Sendable {
     private let output = OSAllocatedUnfairLock(initialState: Output())
 
     private init(
-        store: MapStore, camera: MapCamera, renderer: MapRenderer, rejectedArchives: Bool,
-        diagnostics: RideMapDiagnostics
+        store: MapStore, lease: MapAccess.Lease, camera: MapCamera, renderer: MapRenderer,
+        rejectedArchives: Bool, diagnostics: RideMapDiagnostics
     ) {
         self.store = store
+        self.lease = lease
         self.camera = camera
         self.renderer = renderer
         self.rejectedArchives = rejectedArchives
         self.diagnostics = diagnostics
-        pressure = RideMapPressure { thermal, memory in try renderer.setPressure(thermal: thermal, memory: memory) }
+        pressure = RideMapPressure { thermal, memory in
+            try withExtendedLifetime(lease) { try renderer.setPressure(thermal: thermal, memory: memory) }
+        }
         pressureMonitor = RideMapPressureMonitor(pressure: pressure)
     }
 
+    deinit {
+        // A stream stop during Wi-Fi recovery keeps the store open.
+        Self.closeArchives(in: store, renderer: renderer, lease: lease)
+    }
+
+    private static func closeArchives(in store: MapStore, renderer: MapRenderer?, lease: MapAccess.Lease) {
+        // Renderer destruction is deferred by ThorMapKit. Drain any worker
+        // reads and unpublish the archive generation while the lease is alive.
+        Task {
+            defer { withExtendedLifetime(lease) {} }
+            do {
+                if let renderer {
+                    try renderer.stop()
+                    try await renderer.waitUntilStopped()
+                }
+                _ = try await store.replaceRegions([])
+            } catch {
+                Logger(subsystem: "io.github.rpg18.snatchdash", category: "ride-map")
+                    .error("Could not close ride map readers: \(error)")
+            }
+        }
+    }
+
     @concurrent static func open(
-        directory: URL, engine: ThorMapEngine? = nil, diagnostics: RideMapDiagnostics = .journal
+        directory: URL, engine: ThorMapEngine? = nil, diagnostics: RideMapDiagnostics = .journal,
+        access: MapAccess = .shared, packStore: MapPackStore = .application
     ) async throws -> RideMapSource {
+        let lease = try await access.acquireReader()
+        defer { withExtendedLifetime(lease) {} }
+        return try await open(
+            directory: directory, engine: engine, diagnostics: diagnostics, lease: lease, packStore: packStore)
+    }
+
+    private static func open(
+        directory: URL, engine: ThorMapEngine?, diagnostics: RideMapDiagnostics, lease: MapAccess.Lease,
+        packStore: MapPackStore
+    ) async throws -> RideMapSource {
+        try Task.checkCancellation()
         let engine = try engine ?? ThorMapEngine()
         let store = try await engine.makeMapStore()
         let files = FileManager.default
@@ -47,6 +85,7 @@ final class RideMapSource: Sendable {
             at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ).filter { $0.pathExtension.lowercased() == "pmtiles" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let records = packStore.rideRecords(in: directory)
         var regions: [MapRegion] = []
         var rejected = false
         for file in entries {
@@ -57,7 +96,9 @@ final class RideMapSource: Sendable {
                     rejected = true
                     continue
                 }
-                regions.append(try MapRegion(file: file, code: file.lastPathComponent, sha256: digest(of: file)))
+                let name = file.lastPathComponent
+                let digest = try MapPackStore.rideDigest(for: file, record: records[name])
+                regions.append(try MapRegion(file: file, code: name, sha256: digest))
             } catch is CocoaError {
                 rejected = true
             }
@@ -72,11 +113,21 @@ final class RideMapSource: Sendable {
                 rejected = true
             }
         }
+        let camera: MapCamera
+        let renderer: MapRenderer
+        do {
+            try Task.checkCancellation()
+            camera = try store.makeCamera(mode: .northUp)
+            renderer = try await engine.makeRenderer(store: store)
+        } catch {
+            if !regions.isEmpty { closeArchives(in: store, renderer: nil, lease: lease) }
+            throw error
+        }
+        let source = RideMapSource(
+            store: store, lease: lease, camera: camera, renderer: renderer,
+            rejectedArchives: rejected, diagnostics: diagnostics)
         try Task.checkCancellation()
-        let camera = try store.makeCamera(mode: .northUp)
-        let renderer = try await engine.makeRenderer(store: store)
-        return RideMapSource(
-            store: store, camera: camera, renderer: renderer, rejectedArchives: rejected, diagnostics: diagnostics)
+        return source
     }
 
     static func rejectRegions(_ regions: inout [MapRegion], cause: ThorMapError, failedIndex: Int?) -> Bool {
@@ -93,17 +144,6 @@ final class RideMapSource: Sendable {
         default:
             return false
         }
-    }
-
-    private static func digest(of file: URL) throws -> Data {
-        let reader = try FileHandle(forReadingFrom: file)
-        defer { try? reader.close() }
-        var sha = SHA256()
-        while let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty {
-            try Task.checkCancellation()
-            sha.update(data: chunk)
-        }
-        return Data(sha.finalize())
     }
 
     func source(for ride: RideFrameSource) -> DashFrameSource {
