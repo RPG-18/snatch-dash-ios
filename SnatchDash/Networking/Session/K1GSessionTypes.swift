@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 protocol DashSessionService: Sendable {
     func run() async throws
@@ -64,29 +65,78 @@ enum K1GSessionError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-struct K1GRouteSnapshot: Sendable, Equatable {
-    var title: String
-    var maneuver: UInt8?
-    var primaryUnit: UInt8?
-    var totalDistance: UInt16?
-    var totalUnit: UInt8?
-    var etaHHMM: String?
+typealias K1GGuidanceSource = @Sendable (Date) -> K1GGuidanceSnapshot?
 
-    init(
-        title: String,
-        maneuver: UInt8? = nil,
-        primaryUnit: UInt8? = nil,
-        totalDistance: UInt16? = nil,
-        totalUnit: UInt8? = nil,
-        etaHHMM: String? = nil
-    ) {
-        self.title = title
-        self.maneuver = maneuver
-        self.primaryUnit = primaryUnit
-        self.totalDistance = totalDistance
-        self.totalUnit = totalUnit
-        self.etaHHMM = etaHHMM
+final class K1GGuidanceFeed: Sendable {
+    #if DEBUG && os(iOS)
+        typealias ClearProbe = @Sendable () -> DashCodecGeneration?
+    #endif
+
+    private struct Binding: Sendable {
+        let owner: UUID
+        let source: K1GGuidanceSource
+        let lifetime = DashCodecGeneration()
+        #if DEBUG && os(iOS)
+            var clearProbe: ClearProbe?
+        #endif
     }
+
+    private let binding = OSAllocatedUnfairLock<Binding?>(initialState: nil)
+
+    func bind(owner: UUID, source: @escaping K1GGuidanceSource) {
+        binding.withLock {
+            $0?.lifetime.invalidate()
+            $0 = Binding(owner: owner, source: source)
+        }
+    }
+
+    func clear(owner: UUID) {
+        binding.withLock {
+            guard $0?.owner == owner else { return }
+            $0?.lifetime.invalidate()
+            $0 = nil
+        }
+    }
+
+    func reset() {
+        binding.withLock {
+            $0?.lifetime.invalidate()
+            $0 = nil
+        }
+    }
+
+    func snapshot(at date: Date) -> K1GGuidanceSnapshot? {
+        guard let current = binding.withLock({ $0 }), var snapshot = current.source(date),
+            current.lifetime.isValid
+        else { return nil }
+        snapshot.lifetime = DashCodecGeneration(codec: current.lifetime, scene: snapshot.lifetime)
+        snapshot.bindingOwner = current.owner
+        return snapshot
+    }
+
+    #if DEBUG && os(iOS)
+        func enableClearProbe(owner: UUID, source: @escaping ClearProbe) {
+            binding.withLock {
+                guard $0?.owner == owner else { return }
+                $0?.clearProbe = source
+            }
+        }
+
+        func clearProbeLifetime(for owner: UUID) -> DashCodecGeneration? {
+            guard let current = binding.withLock({ $0 }), current.owner == owner,
+                let absence = current.clearProbe?(), current.lifetime.isValid
+            else { return nil }
+            return DashCodecGeneration(codec: current.lifetime, scene: absence)
+        }
+    #endif
+}
+
+struct K1GGuidanceSnapshot: Sendable {
+    let title: String
+    let etaHHMM: String
+    let navigation: K1GNavigationSnapshot
+    var lifetime: DashCodecGeneration
+    var bindingOwner: UUID? = nil
 }
 
 struct K1GNavigationSnapshot: Sendable, Equatable {

@@ -126,7 +126,7 @@ private actor SessionRTPTransportCloseGate {
 struct K1GSessionTests {
     @Test("run awaits real sends and enters nav exactly once", arguments: [false, true])
     func readyAfterOrderedNavScript(exponentFirst: Bool) async throws {
-        let harness = try await makeReadySession(routeTitle: "Harbor", exponentFirst: exponentFirst)
+        let harness = try await makeReadySession(exponentFirst: exponentFirst)
         let packets = await harness.transport.sentPackets()
         let expectedInitial = K1GScripts.initialBurst(
             hostname: "Snatch",
@@ -151,7 +151,7 @@ struct K1GSessionTests {
             )
         }
 
-        let expectedNav = K1GScripts.enterNavMode(destinationName: "Harbor")
+        let expectedNav = K1GScripts.enterNavMode()
         var actualNav: [SessionTestTransport.Sent] = []
         for expected in expectedNav {
             let encoded = normalizedControlPacket(try K1GCodec.encode(expected.command))
@@ -383,7 +383,6 @@ struct K1GSessionTests {
             link: link,
             timing: clock.timing
         )
-        await session.updateRoute(K1GRouteSnapshot(title: "Harbor"))
         let states = await session.states()
         let readyPeer = Task { () -> String? in
             for await state in states {
@@ -427,7 +426,7 @@ struct K1GSessionTests {
             sentCount: &sentCount
         )
         try await permitScriptAllowingInterleaving(
-            K1GScripts.enterNavMode(destinationName: "Harbor"),
+            K1GScripts.enterNavMode(),
             transport: transport,
             clock: clock,
             sentCount: &sentCount
@@ -456,7 +455,6 @@ struct K1GSessionTests {
             link: link,
             timing: clock.timing
         )
-        await session.updateRoute(K1GRouteSnapshot(title: "Harbor"))
         let states = await session.states()
         let readyPeer = Task { () -> String? in
             for await state in states {
@@ -518,7 +516,7 @@ struct K1GSessionTests {
             sentCount: &sentCount
         )
         try await permitScriptAllowingInterleaving(
-            K1GScripts.enterNavMode(destinationName: "Harbor"),
+            K1GScripts.enterNavMode(),
             transport: transport,
             clock: clock,
             sentCount: &sentCount
@@ -917,7 +915,7 @@ struct K1GSessionTests {
             sentCount: &harness.sentCount
         )
 
-        for tick in 1...4 {
+        for _ in 1...4 {
             await harness.clock.waitForSleeper(requested: .milliseconds(250))
             harness.clock.advance(by: .milliseconds(250))
             try await permitCommand(
@@ -925,13 +923,6 @@ struct K1GSessionTests {
                 transport: harness.transport,
                 sentCount: &harness.sentCount
             )
-            if tick == 4 {
-                try await permitCommand(
-                    .routeCard(K1GRouteCard(title: "Harbor", projectionOn: true)),
-                    transport: harness.transport,
-                    sentCount: &harness.sentCount
-                )
-            }
         }
         // The one-second media card is now blocked in the transport.
         try await waitForPendingCommand(
@@ -1129,7 +1120,7 @@ struct K1GSessionTests {
         harness.collector.cancel()
     }
 
-    @Test("navigation detail is never sent without a current route")
+    @Test("entry and periodic updates send no guidance cards without a route")
     func activeNavigationRequiresRoute() async throws {
         var harness = try await makeReadySession()
         let start = Task { [session = harness.session] in try await session.startProjection() }
@@ -1140,18 +1131,7 @@ struct K1GSessionTests {
         )
         try await start.value
 
-        await harness.session.updateRoute(nil)
-        await harness.session.updateNavigation(
-            K1GNavigationSnapshot(
-                maneuver: 4,
-                primaryDistance: 50,
-                primaryUnit: 1,
-                totalDistance: 500,
-                totalUnit: 1
-            )
-        )
-        let beforePackets = await harness.transport.sentPackets()
-        let before = beforePackets.count
+        let before = await harness.transport.sentPackets().count
         for tick in 1...4 {
             await harness.clock.waitForSleeper(requested: .milliseconds(250))
             harness.clock.advance(by: .milliseconds(250))
@@ -1162,11 +1142,6 @@ struct K1GSessionTests {
             )
             if tick == 4 {
                 try await permitCommand(
-                    .routeCard(K1GRouteCard(title: "", projectionOn: true)),
-                    transport: harness.transport,
-                    sentCount: &harness.sentCount
-                )
-                try await permitCommand(
                     .heartbeat(),
                     transport: harness.transport,
                     sentCount: &harness.sentCount
@@ -1174,26 +1149,9 @@ struct K1GSessionTests {
             }
         }
 
-        let active = normalizedControlPacket(
-            try K1GCodec.encode(
-                .activeNav(
-                    K1GActiveNav(
-                        maneuver: 4,
-                        primaryDistance: 50,
-                        primaryUnit: 1,
-                        totalDistance: 500,
-                        totalUnit: 1,
-                        projectionOn: true
-                    )
-                )
-            )
-        )
         let packets = await harness.transport.sentPackets()
-        #expect(
-            packets[before...].contains {
-                normalizedControlPacket($0.data) == active
-            } == false
-        )
+        #expect(!packets.contains { isGuidancePacket($0.data) })
+        #expect(packets.count - before == 5)
 
         await harness.session.close(farewell: false)
         harness.collector.cancel()
@@ -1362,7 +1320,7 @@ struct K1GSessionTests {
         try await start.value
 
         // Four on-time quarter ticks: three projection-only ticks, then
-        // projectionFrame -> routeCard -> heartbeat at the one-second boundary.
+        // projectionFrame -> heartbeat at the one-second boundary without guidance.
         for tick in 1...4 {
             await harness.clock.waitForSleeper(requested: .milliseconds(250))
             harness.clock.advance(by: .milliseconds(250))
@@ -1372,11 +1330,6 @@ struct K1GSessionTests {
                 sentCount: &harness.sentCount
             )
             if tick == 4 {
-                try await permitCommand(
-                    .routeCard(K1GRouteCard(title: "Harbor", projectionOn: true)),
-                    transport: harness.transport,
-                    sentCount: &harness.sentCount
-                )
                 try await permitCommand(
                     .heartbeat(),
                     transport: harness.transport,
@@ -1396,6 +1349,7 @@ struct K1GSessionTests {
             )
             await harness.events.wait(for: telemetry)
             await harness.clock.waitForSleeper(requested: .milliseconds(250))
+            let registration = harness.clock.registrationCount(for: .milliseconds(250))
             harness.clock.advance(by: jump)
             // A delayed wake emits one current tick, never every missed quarter tick.
             try await permitCommand(
@@ -1404,42 +1358,28 @@ struct K1GSessionTests {
                 sentCount: &harness.sentCount
             )
             try await permitCommand(
-                .routeCard(K1GRouteCard(title: "Harbor", projectionOn: true)),
-                transport: harness.transport,
-                sentCount: &harness.sentCount
-            )
-            try await permitCommand(
                 .heartbeat(),
                 transport: harness.transport,
                 sentCount: &harness.sentCount
             )
-            if index == 2 {
+            while await harness.transport.pendingPackets().isEmpty,
+                harness.clock.registrationCount(for: .milliseconds(250)) == registration
+            {
+                await Task.yield()
+            }
+            if !(await harness.transport.pendingPackets().isEmpty) {
                 try await permitCommand(
-                    .timeSync(
-                        hour: clockTime.hour,
-                        minute: clockTime.minute,
-                        second: clockTime.second
-                    ),
+                    .timeSync(hour: clockTime.hour, minute: clockTime.minute, second: clockTime.second),
                     transport: harness.transport,
-                    sentCount: &harness.sentCount
-                )
+                    sentCount: &harness.sentCount)
             }
         }
         let afterDelayedPackets = await harness.transport.sentPackets()
         let delayedPacketCount = afterDelayedPackets.count - beforeDelayedTicks
-        #expect(delayedPacketCount == 13)
+        #expect(delayedPacketCount == 9)
 
         let packets = await harness.transport.sentPackets()
         let delayed = packets[beforeDelayedTicks...].map { normalizedControlPacket($0.data) }
-        let final = Array(delayed.suffix(3))
-        #expect(final[0] == normalizedControlPacket(try K1GCodec.encode(.projectionFrame)))
-        #expect(
-            final[1]
-                == normalizedControlPacket(
-                    try K1GCodec.encode(.routeCard(K1GRouteCard(title: "Harbor", projectionOn: true)))
-                )
-        )
-        #expect(final[2] == normalizedControlPacket(try K1GCodec.encode(.heartbeat())))
         let timeSync = normalizedControlPacket(
             try K1GCodec.encode(
                 .timeSync(
@@ -1450,6 +1390,9 @@ struct K1GSessionTests {
             )
         )
         #expect(delayed.filter { $0 == timeSync }.count == 1)
+        let final = Array(delayed.filter { $0 != timeSync }.suffix(2))
+        #expect(final[0] == normalizedControlPacket(try K1GCodec.encode(.projectionFrame)))
+        #expect(final[1] == normalizedControlPacket(try K1GCodec.encode(.heartbeat())))
 
         await session.close(farewell: false)
         harness.collector.cancel()

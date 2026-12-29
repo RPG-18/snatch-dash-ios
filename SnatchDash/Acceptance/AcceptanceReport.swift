@@ -143,7 +143,7 @@
             let counts = row.details.counts
             let status = row.details.flags["complete"] == true ? "до возврата" : "неполный интервал"
             let duration = counts["durationMs", default: 0]
-            var lines = ["seq \(row.seq) — Фоновая диагностика: \(duration) мс (\(status))."]
+            var lines = ["seq \(row.seq) — Фоновая диагностика\(lockWindowLabel(row)): \(duration) мс (\(status))."]
             if let start = counts["startMs"] {
                 lines.append("Начало окна: +\(start) мс процесса.")
             }
@@ -167,6 +167,10 @@
             }
             lines.append("Суммарно по сессиям. UDP TX — локальная отправка, не доставка. Тишина не доказывает suspend.")
             return lines.joined(separator: "\n")
+        }
+
+        private static func lockWindowLabel(_ row: AcceptanceEvent) -> String {
+            row.details.counts["window"].map { " · Блокировка №\($0)" } ?? ""
         }
 
         static func describe(_ row: AcceptanceEvent, criterion: AcceptanceCriterion? = nil) -> String {
@@ -195,6 +199,7 @@
             let label =
                 switch AcceptanceFact(rawValue: row.event) {
                 case .traffic: "Обмен (локальные UDP)"
+                case .mapDiagnostics: "Сводка карты (локальные стадии)\(lockWindowLabel(row))"
                 case .codecRecovery: "Локальное восстановление VideoToolbox"
                 default: row.event
                 }

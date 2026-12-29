@@ -22,6 +22,7 @@ jobs:
         shell: bash
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      THORMAP_ARCHIVE: ${{ vars.THORMAP_ARCHIVE || '../ThorMap/build/packages/ThorMapKit.zip' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,5 +57,7 @@ jobs:
           path: |
             build/ci.log
             build/Logs/Test/*.xcresult
+            build/coverage/run.*/SnatchDash.xcresult
+            build/coverage/run.*/SnatchDash.xcresult/**
           if-no-files-found: warn
           retention-days: 7

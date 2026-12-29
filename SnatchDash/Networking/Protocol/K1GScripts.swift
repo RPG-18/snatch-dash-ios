@@ -71,31 +71,14 @@ enum K1GScripts {
         ]
     }
 
-    static func enterNavMode(destinationName: String) -> [K1GScriptStep] {
-        var steps = [
+    static func enterNavMode() -> [K1GScriptStep] {
+        [
             K1GScriptStep(command: .navContext, pauseAfter: .milliseconds(40)),
             K1GScriptStep(command: .emptyLists, pauseAfter: .milliseconds(40)),
-        ]
-        for index in 0..<4 {
-            steps.append(
-                K1GScriptStep(
-                    command: .routeCard(
-                        K1GRouteCard(title: destinationName, projectionOn: false)
-                    ),
-                    pauseAfter: .milliseconds(index == 0 ? 100 : 500)
-                )
-            )
-        }
-        steps.append(contentsOf: [
             K1GScriptStep(command: .projectionFrame, pauseAfter: .milliseconds(60)),
             K1GScriptStep(command: .navPlaceholder, pauseAfter: .milliseconds(10)),
-            K1GScriptStep(command: .navStart, pauseAfter: .milliseconds(40)),
-            K1GScriptStep(
-                command: .routeCard(K1GRouteCard(title: destinationName, projectionOn: true)),
-                pauseAfter: .zero
-            ),
-        ])
-        return steps
+            K1GScriptStep(command: .navStart, pauseAfter: .zero),
+        ]
     }
 
     private static func captured(sequence: UInt8, tlv: K1GTLV) -> K1GCommand {

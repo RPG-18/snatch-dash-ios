@@ -159,7 +159,8 @@ actor SessionTestTransport: K1GTransport {
     private struct PendingSend {
         let id: UUID
         let data: Data
-        let continuation: CheckedContinuation<Void, Error>
+        let guidanceLifetime: DashCodecGeneration?
+        let continuation: CheckedContinuation<DashDatagramSendResult, Error>
     }
 
     nonisolated let cancelledSends: AsyncStream<Data>
@@ -183,21 +184,20 @@ actor SessionTestTransport: K1GTransport {
         self.now = now
     }
 
-    func send(_ data: Data) async throws {
+    func send(_ data: Data, guidanceLifetime: DashCodecGeneration?) async throws -> DashDatagramSendResult {
         guard !closed else { throw DashTransportError.closed }
         if sendPermits > 0 {
             sendPermits -= 1
-            complete(data)
-            return
+            return complete(data, guidanceLifetime: guidanceLifetime)
         }
         let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {
                     pendingSends.append(
-                        PendingSend(id: id, data: data, continuation: continuation)
+                        PendingSend(id: id, data: data, guidanceLifetime: guidanceLifetime, continuation: continuation)
                     )
                     resumePendingWaiters()
                 }
@@ -256,8 +256,7 @@ actor SessionTestTransport: K1GTransport {
             return
         }
         let pending = pendingSends.removeFirst()
-        complete(pending.data)
-        pending.continuation.resume()
+        pending.continuation.resume(returning: complete(pending.data, guidanceLifetime: pending.guidanceLifetime))
         resumePendingWaiters()
     }
 
@@ -287,7 +286,8 @@ actor SessionTestTransport: K1GTransport {
         closed
     }
 
-    private func complete(_ input: Data) {
+    private func complete(_ input: Data, guidanceLifetime: DashCodecGeneration?) -> DashDatagramSendResult {
+        guard guidanceLifetime?.isValid != false else { return .obsoleteCodecGeneration }
         var data = input
         if data.count > 16 {
             data[data.startIndex + 16] = sequence
@@ -299,6 +299,7 @@ actor SessionTestTransport: K1GTransport {
         for (_, continuation) in ready {
             continuation.resume()
         }
+        return .sent
     }
 
     private func resumePendingWaiters() {
@@ -343,6 +344,7 @@ actor SessionEventLog {
 
 actor RTPPacketLog {
     private var packets: [Data] = []
+    var isEmpty: Bool { packets.isEmpty }
     private var observers: [(Int, CheckedContinuation<Void, Never>)] = []
     private(set) var closed = false
 
@@ -507,8 +509,20 @@ struct ReadySessionHarness {
     var sentCount: Int
 }
 
+func isGuidancePacket(_ packet: Data) -> Bool {
+    guard packet.count > 18 else { return false }
+    let start = packet.startIndex
+    return packet[start + 17] == 0x05 && (0x01...0x02).contains(packet[start + 18])
+}
+
+func testGuidanceFeed(_ snapshot: K1GGuidanceSnapshot) -> K1GGuidanceFeed {
+    let feed = K1GGuidanceFeed()
+    feed.bind(owner: UUID()) { _ in snapshot }
+    return feed
+}
+
 func makeReadySession(
-    routeTitle: String = "Harbor",
+    guidanceFeed: K1GGuidanceFeed? = nil,
     exponentFirst: Bool = false,
     rtpLog: RTPPacketLog? = nil,
     customRTPFactory: K1GRTPFactory? = nil
@@ -544,7 +558,7 @@ func makeReadySession(
         timing: clock.timing,
         rtpFactory: factory
     )
-    await session.updateRoute(K1GRouteSnapshot(title: routeTitle))
+    await session.setGuidanceFeed(guidanceFeed)
     let stream = await session.events()
     let eventLog = SessionEventLog()
     let collector = Task {
@@ -580,13 +594,17 @@ func makeReadySession(
     )
     await transport.deliver(incomingPacket([(0x07, 0x01, Data([0x01]))]))
 
-    let nav = K1GScripts.enterNavMode(destinationName: routeTitle)
+    let nav = K1GScripts.enterNavMode()
     try await permitScriptAllowingInterleaving(
         nav,
         transport: transport,
         clock: clock,
         sentCount: &sentCount
     )
+    if guidanceFeed != nil {
+        await permitTLV(type: 0x05, subtype: 0x01, transport: transport, sentCount: &sentCount)
+        await permitTLV(type: 0x05, subtype: 0x02, transport: transport, sentCount: &sentCount)
+    }
     try await run.value
     await eventLog.wait(for: .ready(peer: "10.44.0.9"))
     // End every ready harness immediately after a completed heartbeat. This gives

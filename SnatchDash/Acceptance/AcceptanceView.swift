@@ -206,9 +206,7 @@
                     stimuli
                 }
                 if criterion.isLock {
-                    RideSection(ride: run.ride, canStart: run.canStartRide(with: model.snapshot)) {
-                        run.startRide(with: model.snapshot)
-                    }
+                    AcceptanceRideControls(run: run, snapshot: model.snapshot)
                     Section {
                         Button("Блокирую", systemImage: "lock") { run.lockMarker(with: model.snapshot) }
                             .disabled(!run.canMarkLock(with: model.snapshot))

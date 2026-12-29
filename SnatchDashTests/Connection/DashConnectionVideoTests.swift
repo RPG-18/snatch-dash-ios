@@ -3,6 +3,7 @@ import CoreVideo
 import Foundation
 import Observation
 import Testing
+import ThorMapKit
 import VideoToolbox
 import os
 
@@ -72,6 +73,112 @@ struct DashConnectionVideoTests {
         #expect(stopped.phase == .ready && !stopped.projectionActive)
         #expect(await harness.received.isEmpty)
         await connection.disconnect()
+    }
+
+    @Test func newConnectionRequestRevokesGuidanceAndRejectsLateBindingFromTheOldRequest() async throws {
+        let harness = VideoConnectionHarness()
+        let connection = DashConnection(services: harness.services)
+        let request = UUID(), oldOwner = UUID()
+        let snapshot = K1GGuidanceSnapshot(
+            title: "Current", etaHHMM: "1845",
+            navigation: .init(maneuver: 0x15, primaryDistance: 1, primaryUnit: 0, totalDistance: 2, totalUnit: 0),
+            lifetime: DashCodecGeneration())
+        await connection.connect(ssid: "video-test", password: "", requestID: request)
+        _ = try #require(await wait(connection) { $0.phase == .ready })
+        try await connection.setGuidanceSource({ _ in snapshot }, owner: oldOwner, requestID: request)
+        let pending = try #require(await harness.currentGuidance(at: .now))
+
+        await connection.disconnect()
+        #expect(!pending.lifetime.isValid)
+        #expect(snapshot.lifetime.isValid)
+        let next = UUID(), owner = UUID()
+        await connection.connect(ssid: "video-test", password: "", requestID: next)
+        _ = try #require(await wait(connection) { $0.phase == .ready })
+        #expect(await harness.currentGuidance(at: .now) == nil)
+        try await connection.setGuidanceSource({ _ in snapshot }, owner: owner, requestID: next)
+        await #expect(throws: CancellationError.self) {
+            try await connection.setGuidanceSource({ _ in nil }, owner: oldOwner, requestID: request)
+        }
+        await connection.clearGuidanceSource(owner: oldOwner)
+        #expect(await harness.currentGuidance(at: .now)?.bindingOwner == owner)
+        let nextSource = source()
+        try await connection.startProjection(source: nextSource)
+        await connection.stopRideProjection(sourceID: UUID())
+        #expect(await connection.requestsProjection(nextSource.id))
+        await connection.disconnect()
+    }
+
+    @MainActor @Test func navigationAndSpeechSurviveVideoReconnect() async throws {
+        let origin = GeoPoint(latitude: 0, longitude: 0)
+        let goal = GeoPoint(latitude: 0, longitude: 0.003)
+        let route = try #require(
+            RideRoute(
+                geometry: [origin, goal],
+                sections: [
+                    .init(segment: 0, fraction: 0, endSegment: 0, turn: .straight, roadName: nil, roundaboutExit: nil),
+                    .init(
+                        segment: 0, fraction: 1.0 / 3, endSegment: 0, turn: .right, roadName: "Pier",
+                        roundaboutExit: nil),
+                    .init(
+                        segment: 0, fraction: 2.0 / 3, endSegment: 0, turn: .left, roadName: "Harbor",
+                        roundaboutExit: nil),
+                ],
+                traffic: [.free], providerMeters: 334, secondsWithTraffic: 120))
+        let speech = ReconnectSpeechProbe()
+        let test = RideTestSession(
+            routeProvider: { _, _, _ in [route] }, speechPlayback: speech)
+        do {
+            try await exerciseGuidanceReconnect(test, speech: speech, goal: goal)
+        } catch {
+            await test.cleanUp()
+            throw error
+        }
+        await test.cleanUp()
+    }
+
+    @MainActor
+    private func exerciseGuidanceReconnect(
+        _ test: RideTestSession, speech: ReconnectSpeechProbe, goal: GeoPoint
+    ) async throws {
+        var receipts = test.harness.receipts.makeAsyncIterator()
+        var sleeps = test.clock.sleeps.makeAsyncIterator()
+        var utterances = speech.utterances.makeAsyncIterator()
+        try await test.startRide()
+        let first = try #require(await receipts.next())
+        let updates = try #require(await test.ride.navigationUpdates())
+        var guidance = updates.makeAsyncIterator()
+        test.sendLocation(longitude: 0.0009)
+        test.ride.navigate(.setDestination(goal))
+        while let update = await guidance.next() {
+            if case .choosing(let choices) = update {
+                test.ride.navigate(.select(request: choices.request, index: 0))
+                break
+            }
+        }
+        #expect(await utterances.next() == .turn(.now, .right, roundaboutExit: nil))
+        let before = try #require(await test.harness.currentGuidance(at: test.clock.timing.date()))
+        #expect(before.title == "Pier")
+        try await test.waitForSleep(.seconds(1), from: &sleeps)
+        await test.harness.loseSession()
+        _ = try await test.snapshot { $0.phase == .recovering }
+        test.clock.advance(.seconds(1))
+        try await test.waitForSleep(.milliseconds(1500), from: &sleeps)
+
+        test.sendLocation(longitude: 0.0011)
+        #expect(await utterances.next() == .turn(.advance150, .left, roundaboutExit: nil))
+        test.clock.advance(.milliseconds(1500))
+        var next = await receipts.next()
+        while next?.owner == first.owner { next = await receipts.next() }
+        let fresh = try #require(next)
+        let after = try #require(await test.harness.currentGuidance(at: test.clock.timing.date()))
+        #expect(after.title == "Harbor")
+        #expect(after.navigation.maneuver == 0x14)
+        #expect(after.navigation.totalDistance < before.navigation.totalDistance)
+        #expect(fresh.frame.isKeyFrame && fresh.frame.presentationTime == .zero)
+        let configuration = try #require(await test.harness.configuration)
+        _ = try RideMapSourceTests.decode(configuration: configuration, accessUnit: fresh.frame.annexB)
+        #expect(test.location.starts == 1 && test.location.stops == 0)
+        #expect(test.ride.phase == .active)
     }
 
     @Test func networkRecoveryCreatesFreshEncoderForPreservedProjectionIntent() async throws {
@@ -353,7 +460,7 @@ struct DashConnectionVideoTests {
             #expect(test.ride.phase == .stopping)
             #expect(test.location.stops == 1)
             test.ride.stop()
-            late(.sample(speed: 10, timestamp: .now))
+            late(TestRideLocation.sample(speed: 10))
             late(.failed)
             await test.ride.waitUntilStopped()
 
@@ -400,7 +507,7 @@ struct DashConnectionVideoTests {
             try await test.startRide()
             _ = try #require(await receipts.next())
             #expect(test.location.requests == 0)
-            test.location.send(.sample(speed: 0, timestamp: .now))
+            test.location.send(TestRideLocation.sample(speed: 0))
             try #require(test.ride.hasFix)
 
             switch interruption {
@@ -460,7 +567,7 @@ struct DashConnectionVideoTests {
             let first = try #require(await receipts.next())
             try #require(first.frame.isKeyFrame)
             #expect(!test.ride.hasFix)
-            test.location.send(.sample(speed: 0, timestamp: .now))
+            test.location.send(TestRideLocation.sample(speed: 0))
             try #require(test.ride.hasFix)
 
             test.location.send(.unavailable)
@@ -485,7 +592,7 @@ struct DashConnectionVideoTests {
             var receipts = test.harness.receipts.makeAsyncIterator()
             try await test.startRide()
             let first = try #require(await receipts.next())
-            test.location.send(.sample(speed: 10, timestamp: .now))
+            test.location.send(TestRideLocation.sample(speed: 10))
             try #require(test.ride.hasFix)
 
             test.ride.setForeground(false)
@@ -504,6 +611,66 @@ struct DashConnectionVideoTests {
             #expect(test.location.starts == 1)
             #expect(test.location.stops == 0)
             #expect(await test.harness.projectionStarts == 2)
+        }
+    }
+
+    @MainActor @Test(arguments: MapOpeningInterruption.allCases)
+    func recoveryWhileOpeningMapsRetainsOnlyTheCurrentRide(_ interruption: MapOpeningInterruption) async throws {
+        let map = MapPreparationGate()
+        try await withRide(mapPreparation: map) { test in
+            defer { map.release() }
+            var openings = map.openings.makeAsyncIterator()
+            var receipts = test.harness.receipts.makeAsyncIterator()
+            var sleeps = test.clock.sleeps.makeAsyncIterator()
+            try await test.connect()
+            await test.returnToForeground()
+            test.ride.start()
+            try #require(await openings.next() != nil)
+            try #require(test.ride.phase == .starting)
+            try await test.beginRecovery()
+            test.sendLocation(longitude: 0.001)
+            #expect(test.ride.hasFix)
+            #expect(test.location.starts == 1 && test.location.stops == 0)
+
+            if interruption == .terminal {
+                test.clock.advance(.seconds(120))
+                _ = try await test.snapshot { $0.phase == .failed }
+            } else if interruption == .stopWhileOpening {
+                test.ride.stop()
+            } else {
+                map.release()
+                _ = try await test.snapshot { $0.phase == .recovering && $0.videoState == .preparing }
+                if interruption == .stopWhileWaiting { test.ride.stop() }
+            }
+
+            if interruption == .reconnect {
+                test.clock.advance(.milliseconds(1500))
+                _ = try await test.snapshot { $0.phase == .ready && $0.videoState == .running }
+                try await test.waitForSleep(DashVideoProfile.idle.interval, from: &sleeps)
+                test.clock.advance(DashVideoProfile.idle.interval)
+                let first = try #require(await receipts.next())
+                try await test.waitForPhase(.active)
+                #expect(first.frame.isKeyFrame)
+                #expect(map.sourceStarts == 1)
+                #expect(await test.harness.projectionStarts == 1)
+                #expect(test.location.starts == 1 && test.location.stops == 0)
+                #expect(test.ride.hasFix)
+            } else {
+                #expect(test.location.stops == 1)
+                map.release()
+                await test.ride.waitUntilStopped()
+                #expect(test.ride.phase == .idle)
+                #expect(test.ride.notice == nil)
+                #expect(!test.ride.hasFix)
+                if interruption != .terminal {
+                    test.clock.advance(.milliseconds(1500))
+                    _ = try await test.snapshot { $0.phase == .ready }
+                    try await test.waitForSleep(.seconds(1), from: &sleeps)
+                    try await test.expectControlWithoutVideo(expectedStarts: 0)
+                }
+                #expect(map.sourceStarts == 0)
+                #expect(await test.harness.received.isEmpty)
+            }
         }
     }
 
@@ -570,7 +737,7 @@ struct DashConnectionVideoTests {
     #if DEBUG
         @MainActor @Test func locationCallbackPrecedesEachBatchResultButNotErrors() {
             enum Signal: Equatable {
-                case callback, unavailable, sample(Double, Date), other
+                case callback, unavailable, sample(Double?), other
             }
 
             let provider = RideLocation()
@@ -579,27 +746,24 @@ struct DashConnectionVideoTests {
                 switch event {
                 case .locationCallback: signals.append(.callback)
                 case .unavailable: signals.append(.unavailable)
-                case .sample(let speed, let timestamp): signals.append(.sample(speed, timestamp))
+                case .sample(let sample): signals.append(.sample(sample.speed))
                 default: signals.append(.other)
                 }
             }
             let manager = CLLocationManager()
             let timestamp = Date()
-            let invalid = CLLocation(
+            let positionOnly = CLLocation(
                 coordinate: .init(latitude: 10, longitude: 20), altitude: 0, horizontalAccuracy: 5,
-                verticalAccuracy: 5, course: 0, speed: -1, timestamp: timestamp)
-            let valid = CLLocation(
-                coordinate: invalid.coordinate, altitude: 0, horizontalAccuracy: 5,
+                verticalAccuracy: 5, course: 0, speed: -1, timestamp: timestamp.addingTimeInterval(-1))
+            let withSpeed = CLLocation(
+                coordinate: positionOnly.coordinate, altitude: 0, horizontalAccuracy: 5,
                 verticalAccuracy: 5, course: 0, speed: 0, timestamp: timestamp)
 
             provider.locationManager(manager, didUpdateLocations: [])
-            provider.locationManager(manager, didUpdateLocations: [invalid])
-            provider.locationManager(manager, didUpdateLocations: [invalid, valid])
+            provider.locationManager(manager, didUpdateLocations: [positionOnly])
+            provider.locationManager(manager, didUpdateLocations: [positionOnly, withSpeed])
             provider.locationManager(manager, didFailWithError: CLError(.locationUnknown))
-            #expect(
-                signals == [
-                    .callback, .unavailable, .callback, .unavailable, .callback, .sample(0, timestamp), .unavailable,
-                ])
+            #expect(signals == [.callback, .callback, .sample(nil), .callback, .sample(0), .unavailable])
         }
 
         @available(iOS 17.4, *)
@@ -641,6 +805,68 @@ struct DashConnectionVideoTests {
             }
         }
 
+        @MainActor @Test func completedAcceptanceExportsOnlyRecordedObservations() async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try await withRide { test in
+                let model = AcceptanceRunModel(connection: test.connection, ride: test.ride, journalRoot: directory)
+                await model.begin(model: "", firmware: "", sim: .unknown, conditions: "")
+                let runID = try #require(model.activeRun)
+                model.startAttempt(.control)
+                model.observe(.negative, index: 0, note: "  нет реакции  ")
+                model.note("  ")
+                model.block("  нет оборудования  ")
+                model.startAttempt(.control)
+                model.block("нет дэша")
+                await model.finish()
+
+                let saved = try #require(model.history.first { $0.runID == runID })
+                let attempts = AcceptanceEvaluation(snapshot: saved).attempts(for: .control)
+                #expect(attempts.map(\.result) == [.failed, .blocked])
+                #expect(Set(attempts.map(\.id)).count == 2)
+                let observations = saved.events.filter { $0.event == AcceptanceFact.observation.rawValue }
+                try #require(observations.count == 1)
+                #expect(observations[0].details.observation?.note == "нет реакции")
+                #expect(observations[0].details.codes["mark"] == AcceptanceMark.negative.rawValue)
+                let blockers = saved.events.filter { $0.event == AcceptanceFact.blocker.rawValue }
+                #expect(blockers.compactMap(\.details.observation?.reason) == ["нет оборудования", "нет дэша"])
+                #expect(blockers.compactMap(\.attemptID) == attempts.map(\.id))
+
+                await model.export(runID)
+                let files = try #require(model.share?.files)
+                defer {
+                    if let folder = files.first?.deletingLastPathComponent() {
+                        try? FileManager.default.removeItem(at: folder)
+                    }
+                }
+                let reportURL = try #require(files.first { $0.lastPathComponent == "report.md" })
+                let report = try String(contentsOf: reportURL, encoding: .utf8)
+                for text in ["нет оборудования", "нет дэша", "нет реакции", AcceptanceMark.negative.title] {
+                    #expect(report.contains(text))
+                }
+                let eventsURL = try #require(files.first { $0.lastPathComponent == "events.jsonl" })
+                let events = try String(contentsOf: eventsURL, encoding: .utf8).split(separator: "\n")
+                #expect(events.count == saved.events.count)
+                for line in events {
+                    let event = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                    #expect((event?["runID"] as? String).flatMap(UUID.init(uuidString:)) == runID)
+                }
+            }
+        }
+
+        @MainActor @Test func missingAcceptanceRunCannotBeShared() async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try await withRide { test in
+                let model = AcceptanceRunModel(connection: test.connection, ride: test.ride, journalRoot: directory)
+                await model.export(UUID())
+                #expect(model.share == nil)
+                #expect(model.error == "Не удалось подготовить файлы для экспорта.")
+                #expect(!model.busy)
+            }
+        }
+
         @MainActor @Test func finishingLockAcceptanceStopsRideAndCorrelatesLiveStreams() async throws {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -669,15 +895,17 @@ struct DashConnectionVideoTests {
                 try await test.waitForPhase(.active)
                 let projecting = try await test.snapshot { $0.phase == .ready && $0.projectionActive }
                 try #require(model.canMarkLock(with: projecting))
-                test.location.send(.sample(speed: 10, timestamp: .now))
-                test.location.send(.sample(speed: 11, timestamp: .now))
+                test.location.send(TestRideLocation.sample(speed: 10))
+                test.location.send(TestRideLocation.sample(speed: 11))
                 try #require(test.ride.hasFix)
                 model.lockMarker(with: projecting)
                 model.scene(active: false)
                 test.location.send(.locationCallback)
                 test.location.send(.unavailable)
                 test.location.send(.locationCallback)
-                test.location.send(.sample(speed: 0, timestamp: .now))
+                test.location.send(TestRideLocation.sample(speed: nil))
+                test.location.send(.locationCallback)
+                test.location.send(TestRideLocation.sample(speed: 0))
                 test.ride.setForeground(false)
                 await test.connection.setForeground(false)
 
@@ -733,7 +961,8 @@ struct DashConnectionVideoTests {
             #expect(rideEvents[1].seq < started[0].seq)
             #expect(rideEvents[2].details.counts.isEmpty && rideEvents[2].details.measurements.isEmpty)
             let background = try #require(events.first { $0.event == AcceptanceFact.backgroundDiagnostics.rawValue })
-            #expect(background.details.counts["locationCallback"] == 2)
+            #expect(background.details.counts["locationCallback"] == 3)
+            #expect(background.details.counts["locationPosition"] == 2)
             #expect(background.details.counts["locationSample"] == 1)
             #expect(background.details.measurements.isEmpty && background.details.codes.isEmpty)
             for key in ["latitude", "longitude", "speed"] {
@@ -832,13 +1061,55 @@ enum RideInterruption: CaseIterable, Sendable {
     case revoked, onceExpired, providerDenied, locationFailure, producerFailure, disconnect
 }
 
+enum MapOpeningInterruption: CaseIterable, Sendable {
+    case reconnect, stopWhileOpening, stopWhileWaiting, terminal
+}
+
+@MainActor
+private final class MapPreparationGate {
+    let openings: AsyncStream<Void>
+    private let opening: AsyncStream<Void>.Continuation
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+    private let starts = OSAllocatedUnfairLock(initialState: 0)
+
+    init() { (openings, opening) = AsyncStream.makeStream() }
+
+    var sourceStarts: Int { starts.withLock { $0 } }
+
+    func prepare(_ renderer: RideFrameSource) async -> (source: DashFrameSource, rejectedArchives: Bool) {
+        if !released {
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                opening.yield(())
+            }
+        }
+        let base = renderer.source
+        let source = DashFrameSource(
+            id: base.id, speed: base.speed, codecRecoveryAllowed: base.codecRecoveryAllowed,
+            schedule: .init(
+                start: { [starts] in starts.withLock { $0 += 1 } },
+                prepare: { _, _, _ in }, beginTick: { _, _ in }, finishTick: {}, stop: {}),
+            draw: base.draw)
+        return (source, false)
+    }
+
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
 @MainActor
 private func withRide(
     authorization: CLAuthorizationStatus = .authorizedWhenInUse,
     encoderFactory: @escaping DashVideoEncoderFactory = { DashVideoEncoder() },
+    mapPreparation: MapPreparationGate? = nil,
     _ body: @MainActor (RideTestSession) async throws -> Void
 ) async throws {
-    let test = RideTestSession(authorization: authorization, encoderFactory: encoderFactory)
+    let test = RideTestSession(
+        authorization: authorization, encoderFactory: encoderFactory, mapPreparation: mapPreparation)
     do {
         try await body(test)
     } catch {
@@ -856,11 +1127,37 @@ private final class RideTestSession {
     let location: TestRideLocation
     let ride: DashRide
 
-    init(authorization: CLAuthorizationStatus, encoderFactory: @escaping DashVideoEncoderFactory) {
+    init(
+        authorization: CLAuthorizationStatus = .authorizedWhenInUse,
+        encoderFactory: @escaping DashVideoEncoderFactory = { DashVideoEncoder() },
+        mapPreparation: MapPreparationGate? = nil,
+        routeProvider: RideNavigation.RouteProvider? = nil,
+        speechPlayback: (any RideSpeechPlayback)? = nil
+    ) {
         connection = DashConnection(services: harness.services, timing: clock.timing, encoderFactory: encoderFactory)
         let location = TestRideLocation(authorization: authorization)
         self.location = location
-        ride = DashRide(connection: connection, makeLocation: { location })
+        ride = DashRide(
+            connection: connection, mapDirectory: mapPreparation == nil ? nil : .temporaryDirectory,
+            openMap: { _, renderer, _ in
+                let gate = try #require(mapPreparation)
+                return await gate.prepare(renderer)
+            },
+            makeLocation: { location },
+            makeNavigation: { [clock] observer in
+                if let routeProvider {
+                    return RideNavigation(timing: clock.timing, voiceObserver: observer, provider: routeProvider)
+                }
+                return RideNavigation(voiceObserver: observer)
+            }, speechPlayback: speechPlayback)
+    }
+
+    func sendLocation(longitude: Double) {
+        location.send(
+            .sample(
+                RideLocationSample(
+                    coordinate: .init(latitude: 0, longitude: longitude), horizontalAccuracy: 5,
+                    speed: nil, speedAccuracy: nil, course: nil, courseAccuracy: nil, measuredAt: clock.timing.now())))
     }
 
     func connect() async throws {
@@ -956,6 +1253,15 @@ private final class TestRideLocation: RideLocationProviding {
     private(set) var stops = 0
 
     init(authorization: CLAuthorizationStatus) { self.authorization = authorization }
+
+    static func sample(speed: Double?) -> RideLocationEvent {
+        .sample(
+            RideLocationSample(
+                coordinate: CLLocationCoordinate2D(latitude: 55, longitude: 37), horizontalAccuracy: 5,
+                speed: speed, speedAccuracy: nil, course: nil, courseAccuracy: nil,
+                measuredAt: DashTiming.continuous.now()))
+    }
+
     func requestAccess() { requests += 1 }
     func start() { starts += 1 }
     func stop() { stops += 1 }
@@ -965,6 +1271,17 @@ private final class TestRideLocation: RideLocationProviding {
         authorization = value
         send(.authorizationChanged)
     }
+}
+
+@MainActor
+private final class ReconnectSpeechProbe: RideSpeechPlayback {
+    let utterances: AsyncStream<RideVoiceCue.Content>
+    private let continuation: AsyncStream<RideVoiceCue.Content>.Continuation
+
+    init() { (utterances, continuation) = AsyncStream.makeStream() }
+
+    func play(_ content: RideVoiceCue.Content) { continuation.yield(content) }
+    func stop() {}
 }
 
 private actor VideoConnectionHarness {
@@ -978,6 +1295,8 @@ private actor VideoConnectionHarness {
     private var rejects = false
     private var rejectsNextFrame = false
     private var sessionFailure: String?
+    private var guidanceFeed: K1GGuidanceFeed?
+    private(set) var configuration: Data?
     private var active = false
     private(set) var received: [EncodedAccessUnit] = []
     nonisolated let frames: AsyncStream<EncodedAccessUnit>
@@ -1024,6 +1343,13 @@ private actor VideoConnectionHarness {
         if notify { signal?.yield(.ended(reason)) }
     }
 
+    func currentGuidance(at date: Date) -> K1GGuidanceSnapshot? { guidanceFeed?.snapshot(at: date) }
+
+    private func setGuidanceFeed(_ feed: K1GGuidanceFeed, owner: UUID) {
+        guard self.owner == owner else { return }
+        guidanceFeed = feed
+    }
+
     private func terminalFailure(owner: UUID) -> String? { self.owner == owner ? sessionFailure : nil }
 
     private func handle() -> DashSessionHandle {
@@ -1031,15 +1357,18 @@ private actor VideoConnectionHarness {
         let current = owner
         active = false
         sessionFailure = nil
+        guidanceFeed = nil
+        configuration = nil
         let (events, signal) = AsyncStream<DashSessionHandle.Signal>.makeStream()
         self.signal = signal
         return DashSessionHandle(
             run: {}, close: { _ in signal.finish() }, events: { events }, setTrafficPaused: { _ in },
             updateMedia: { await self.recordMedia($0, owner: current) },
+            setGuidanceFeed: { await self.setGuidanceFeed($0, owner: current) },
             video: DashVideoDestination(
                 start: { await self.setActive(true, owner: current) },
                 stop: { await self.setActive(false, owner: current) },
-                configure: { _ in await self.configures(owner: current) },
+                configure: { await self.configure($0, owner: current) },
                 enqueue: { await self.receive($0, owner: current) }
             ),
             terminalFailure: { await self.terminalFailure(owner: current) }
@@ -1057,7 +1386,11 @@ private actor VideoConnectionHarness {
         mediaCommands.append(media?.title)
     }
 
-    private func configures(owner: UUID) -> Bool { self.owner == owner && active && !rejects }
+    private func configure(_ data: Data, owner: UUID) -> Bool {
+        guard self.owner == owner, active, !rejects else { return false }
+        configuration = data
+        return true
+    }
     private func receive(_ frame: EncodedAccessUnit, owner: UUID) async -> K1GProjectionEnqueueResult {
         if hold {
             hold = false

@@ -38,7 +38,9 @@ enum DashDatagramSendResult: Sendable, Equatable {
 }
 
 protocol DashDatagramSending: Sendable {
-    func send(_ data: Data, host: String, port: UInt16) async throws
+    func send(
+        _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult
     func close() async
 }
 

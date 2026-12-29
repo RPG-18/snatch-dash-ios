@@ -172,9 +172,9 @@
             !busy && !videoBusy && !requestedTestVideo && scope?.task.isLock == true && ride.canStart(with: snapshot)
         }
 
-        func startRide(with snapshot: DashConnectionSnapshot) {
+        func startRide(with snapshot: DashConnectionSnapshot, map: Bool = false, probeClear: Bool = false) {
             guard canStartRide(with: snapshot), let scope else { return }
-            ride.startForAcceptance(scope, softwareEncoder: softwareEncoder)
+            ride.startForAcceptance(scope, softwareEncoder: softwareEncoder, map: map, probeClear: probeClear)
         }
 
         func setSoftwareEncoder(_ enabled: Bool) {

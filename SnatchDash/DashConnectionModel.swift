@@ -33,7 +33,7 @@ final class DashConnectionModel {
     ) {
         self.connection = connection
         self.credentials = credentials
-        ride = DashRide(connection: connection)
+        ride = DashRide(connection: connection, mapDirectory: URL.documentsDirectory.appending(path: "maps"))
         #if DEBUG
             acceptance = AcceptanceRunModel(connection: connection, ride: ride)
         #endif

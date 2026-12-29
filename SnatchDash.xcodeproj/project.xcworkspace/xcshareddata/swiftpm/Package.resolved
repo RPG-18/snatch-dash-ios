@@ -1,0 +1,15 @@
+{
+  "originHash" : "dbeabb26268750f71aac0236fe280626a0c559719c1fa84f257bfdcc01cfadc1",
+  "pins" : [
+    {
+      "identity" : "mapkit-ios",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/yandex/mapkit-ios",
+      "state" : {
+        "revision" : "faa8279b67ce5d8ddc8ac8d7c669cc2db862df9f",
+        "version" : "4.47.0"
+      }
+    }
+  ],
+  "version" : 3
+}

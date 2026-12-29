@@ -81,6 +81,7 @@ extension DashConnectionServices {
                     },
                     setTrafficPaused: { gate.setPaused($0) },
                     updateMedia: { await session.updateMedia($0, requireProjection: true) },
+                    setGuidanceFeed: { await session.setGuidanceFeed($0) },
                     video: DashVideoDestination(
                         start: { try await session.startProjection() },
                         stop: { await session.stopProjection() },

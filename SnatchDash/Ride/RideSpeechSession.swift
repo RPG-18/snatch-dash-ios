@@ -1,0 +1,162 @@
+import AVFoundation
+import Foundation
+import os
+
+@MainActor
+protocol RideSpeechPlayback: AnyObject {
+    func play(_ content: RideVoiceCue.Content)
+    func stop()
+}
+
+@MainActor
+final class RideSpeechPlayer {
+    private let playback: any RideSpeechPlayback
+    private let isCurrent: @MainActor (RideVoiceCue) -> Bool
+    private var interrupted = false
+    private var pending: RideVoiceCue?
+
+    init(playback: any RideSpeechPlayback, isCurrent: @escaping @MainActor (RideVoiceCue) -> Bool) {
+        self.playback = playback
+        self.isCurrent = isCurrent
+    }
+
+    func receive(_ event: RideVoiceEvent) {
+        switch event {
+        case .clear:
+            pending = nil
+            playback.stop()
+        case .announce(let cue):
+            guard isCurrent(cue) else { return }
+            if interrupted { pending = cue } else { playback.play(cue.content) }
+        }
+    }
+
+    func beginInterruption() {
+        guard !interrupted else { return }
+        interrupted = true
+        pending = nil
+        playback.stop()
+    }
+
+    func endInterruption(shouldResume: Bool) {
+        guard interrupted else { return }
+        interrupted = false
+        let cue = pending
+        pending = nil
+        if shouldResume, let cue, isCurrent(cue) { playback.play(cue.content) }
+    }
+}
+
+@MainActor
+final class RideSpeechSession {
+    private let player: RideSpeechPlayer
+    private var observer: (any NSObjectProtocol)?
+    private var foreground = false
+
+    init(playback: (any RideSpeechPlayback)?, isCurrent: @escaping @MainActor (RideVoiceCue) -> Bool) {
+        player = RideSpeechPlayer(playback: playback ?? SystemRideSpeech(), isCurrent: isCurrent)
+        observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                let type = AVAudioSession.InterruptionType(rawValue: raw)
+            else { return }
+            let flag = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            // Accept the legacy suspension marker without referencing the deprecated SDK constant.
+            let suspended = notification.userInfo?["AVAudioSessionInterruptionWasSuspendedKey"] as? Bool == true
+            MainActor.assumeIsolated {
+                self?.handleInterruption(type, options: .init(rawValue: flag), wasSuspended: suspended)
+            }
+        }
+    }
+
+    isolated deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func setForeground(_ active: Bool) {
+        guard active != foreground else { return }
+        foreground = active
+        if active { player.endInterruption(shouldResume: false) }
+    }
+
+    func handleInterruption(
+        _ type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions, wasSuspended: Bool
+    ) {
+        switch type {
+        case .began:
+            if !(wasSuspended && foreground) { player.beginInterruption() }
+        case .ended:
+            player.endInterruption(shouldResume: options.contains(.shouldResume))
+        @unknown default: break
+        }
+    }
+
+    func receive(_ event: RideVoiceEvent) { player.receive(event) }
+}
+
+@MainActor
+private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynthesizerDelegate {
+    private let synthesizer = AVSpeechSynthesizer()
+    private var utterance: ObjectIdentifier?
+    private var active = false
+    private static let log = Logger(subsystem: "io.github.rpg18.snatchdash", category: "ride-speech")
+
+    override init() {
+        super.init()
+        synthesizer.usesApplicationAudioSession = true
+        synthesizer.delegate = self
+    }
+
+    func play(_ content: RideVoiceCue.Content) {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(
+                .playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
+            try session.setActive(true)
+            active = true
+        } catch {
+            Self.log.error("Could not activate navigation speech")
+            return
+        }
+        if utterance != nil { synthesizer.stopSpeaking(at: .immediate) }
+        let language = Locale.preferredLanguages.first ?? "en"
+        let russian = Locale(identifier: language).language.languageCode?.identifier == "ru"
+        let announcement = AVSpeechUtterance(string: RideVoicePhrase.text(for: content, russian: russian))
+        announcement.voice = AVSpeechSynthesisVoice(language: russian ? "ru-RU" : "en-US")
+        utterance = ObjectIdentifier(announcement)
+        synthesizer.speak(announcement)
+    }
+
+    func stop() {
+        if utterance != nil { synthesizer.stopSpeaking(at: .immediate) }
+        utterance = nil
+        deactivate()
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        complete(ObjectIdentifier(utterance))
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        complete(ObjectIdentifier(utterance))
+    }
+
+    private nonisolated func complete(_ identifier: ObjectIdentifier) {
+        Task { @MainActor [weak self] in
+            guard let self, self.utterance == identifier else { return }
+            self.utterance = nil
+            self.deactivate()
+        }
+    }
+
+    private func deactivate() {
+        guard active else { return }
+        active = false
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            Self.log.error("Could not release navigation speech audio session")
+        }
+    }
+}

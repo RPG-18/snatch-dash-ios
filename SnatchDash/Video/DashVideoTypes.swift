@@ -9,15 +9,38 @@ enum CodecRecoveryOutcome: String, Sendable {
 /// Frames already handed to another executor may outlive their VT session.
 final class DashCodecGeneration: Sendable {
     private let valid = OSAllocatedUnfairLock(initialState: true)
+    private let parents: (codec: DashCodecGeneration, scene: DashCodecGeneration)?
 
-    var isValid: Bool { valid.withLock { $0 } }
+    init() { parents = nil }
+
+    init(codec: DashCodecGeneration, scene: DashCodecGeneration) { parents = (codec, scene) }
+
+    var isValid: Bool { withValidity { true } ?? false }
 
     /// Runs on the caller's executor without suspension; the syscall body must not block.
     func withValidity<Result>(_ body: () -> Result) -> Result? {
-        valid.withLockUnchecked { $0 ? body() : nil }
+        valid.withLockUnchecked { active in
+            guard active else { return nil }
+            guard let parents else { return body() }
+            return parents.codec.withValidity { parents.scene.withValidity(body) } ?? nil
+        }
     }
 
     func invalidate() { valid.withLock { $0 = false } }
+}
+
+/// Preparation uses the producer's deadline; drawing remains synchronous on the encoder queue.
+struct DashFrameSchedule: Sendable {
+    let start: @Sendable () throws -> Void
+    let prepare: @Sendable (DashTiming, Duration, DashVideoProfile) async throws -> Void
+    let beginTick: @Sendable (DashVideoProfile, Bool) -> Void
+    let finishTick: @Sendable () -> Void
+    let stop: @Sendable () async throws -> Void
+    var skipTicks: (@Sendable (DashVideoProfile, Int) -> Void)? = nil
+
+    func reportSkippedTicks(_ count: Int, profile: DashVideoProfile) {
+        skipTicks?(profile, count)
+    }
 }
 
 /// Drawing is synchronous on the encoder's serial queue, never on MainActor.
@@ -27,17 +50,23 @@ struct DashFrameSource: Sendable {
     let id: UUID
     let speed: @Sendable () -> Double
     let codecRecoveryAllowed: (@Sendable () -> Bool)?
+    let schedule: DashFrameSchedule?
+    let sceneGeneration: (@Sendable () -> DashCodecGeneration)?
     let draw: @Sendable (CVPixelBuffer, Duration) throws -> Bool
 
     init(
         id: UUID = UUID(),
         speed: @escaping @Sendable () -> Double = { 0 },
         codecRecoveryAllowed: (@Sendable () -> Bool)? = nil,
+        schedule: DashFrameSchedule? = nil,
+        sceneGeneration: (@Sendable () -> DashCodecGeneration)? = nil,
         draw: @escaping @Sendable (CVPixelBuffer, Duration) throws -> Bool
     ) {
         self.id = id
         self.speed = speed
         self.codecRecoveryAllowed = codecRecoveryAllowed
+        self.schedule = schedule
+        self.sceneGeneration = sceneGeneration
         self.draw = draw
     }
 }

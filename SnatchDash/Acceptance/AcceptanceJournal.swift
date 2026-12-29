@@ -168,8 +168,18 @@
         static let startedEvent = "runStarted"
         static let finishedEvent = "runFinished"
         static let lossEvent = "evidenceLost"
-        static let defaultRoot = URL.applicationSupportDirectory.appending(
-            path: "Acceptance", directoryHint: .isDirectory)
+        static let defaultRoot: URL = {
+            #if targetEnvironment(simulator)
+                if let value = ProcessInfo.processInfo.environment["SNATCHDASH_UI_TEST_RUN_ID"],
+                    let id = UUID(uuidString: value)
+                {
+                    return FileManager.default.temporaryDirectory
+                        .appending(path: "AcceptanceUITests")
+                        .appending(path: id.uuidString, directoryHint: .isDirectory)
+                }
+            #endif
+            return URL.applicationSupportDirectory.appending(path: "Acceptance", directoryHint: .isDirectory)
+        }()
         fileprivate static let processID = UUID()
         private static let processOrigin = ContinuousClock.now
         private static let utcFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)

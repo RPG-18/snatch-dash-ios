@@ -343,6 +343,56 @@ struct UDPDatagramSocketTests {
         blockedContinuation.finish()
     }
 
+    @Test func revokedControlDatagramSkipsSyscallAndReusesSequence() async throws {
+        let interfaceIndex = try loopbackInterfaceIndex()
+        let link = try loopbackLink(interfaceIndex: interfaceIndex)
+        let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
+        let (blocked, blockedContinuation) = AsyncStream<Void>.makeStream()
+        let gate = DashTrafficGate(onBlocked: { blockedContinuation.yield() })
+        let retry = ControlledWriteRetry(failFirstSend: false)
+        let sender = try await UDPDatagramSocket.open(
+            interfaceIndex: interfaceIndex, trafficGate: gate, systemCalls: retry.systemCalls)
+        let transport = DashUDPTransport(
+            link: link,
+            controlRemotePort: receiver.localPort,
+            transmitter: LoopbackControlSender(socket: sender),
+            receiver: receiver,
+            initialSequence: 0xFF,
+            trafficGate: gate
+        )
+        let routeCard = try K1GPacket.build([K1GTLV(type: 0x05, subtype: 0x01, value: Data())])
+        let activeNav = try K1GPacket.build([K1GTLV(type: 0x05, subtype: 0x02, value: Data())])
+        let heartbeat = try K1GCodec.encode(.heartbeat())
+        let expectedRouteCard = try K1GPacket.patchSequence(routeCard, sequence: 0xFF)
+        let expectedHeartbeat = try K1GPacket.patchSequence(heartbeat, sequence: 0)
+        let lifetime = DashCodecGeneration()
+
+        do {
+            #expect(try await transport.send(routeCard, guidanceLifetime: lifetime) == .sent)
+            #expect(try await receiver.receive().data == expectedRouteCard)
+
+            gate.setPaused(true)
+            let stalled = Task { try await transport.send(activeNav, guidanceLifetime: lifetime) }
+            var iterator = blocked.makeAsyncIterator()
+            _ = await iterator.next()
+            lifetime.invalidate()
+            gate.setPaused(false)
+
+            #expect(try await stalled.value == .obsoleteCodecGeneration)
+            #expect(retry.sendAttempts == 1)
+            try await transport.send(heartbeat)
+            #expect(try await receiver.receive().data == expectedHeartbeat)
+            #expect(retry.sendAttempts == 2)
+        } catch {
+            await transport.close()
+            blockedContinuation.finish()
+            throw error
+        }
+
+        await transport.close()
+        blockedContinuation.finish()
+    }
+
     @Test func cancellationAndCloseCompleteWhileSocketIsPaused() async throws {
         let interfaceIndex = try loopbackInterfaceIndex()
         let receiver = try await UDPDatagramSocket.open(interfaceIndex: interfaceIndex)
@@ -469,6 +519,18 @@ private func sendOutcome(
     } catch {
         return .unexpected
     }
+}
+
+private struct LoopbackControlSender: DashDatagramSending {
+    let socket: UDPDatagramSocket
+
+    func send(
+        _ data: Data, host: String, port: UInt16, codecGeneration: DashCodecGeneration?
+    ) async throws -> DashDatagramSendResult {
+        try await socket.send(data, host: "127.0.0.1", port: port, codecGeneration: codecGeneration)
+    }
+
+    func close() async { await socket.close() }
 }
 
 private final class ControlledWriteRetry: @unchecked Sendable {
