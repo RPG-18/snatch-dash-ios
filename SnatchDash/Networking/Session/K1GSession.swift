@@ -141,9 +141,9 @@ actor K1GSession: DashSessionService {
     private var lastReceiveAt: Duration?
 
     private var guidance: K1GGuidanceFeed?
-    #if DEBUG && os(iOS)
-        private var displayedOwner: UUID?
-    #endif
+    private var displayedOwner: UUID?
+    private var clearPolicy: K1GClearPolicy
+    private var clearPermission: DashCodecGeneration?
     private var media: K1GMediaSnapshot?
     private var call: K1GCallSnapshot?
     private var sentCaller: String?
@@ -191,6 +191,7 @@ actor K1GSession: DashSessionService {
         transport: any K1GTransport,
         link: DashLink,
         timing: DashTiming = .continuous,
+        clearPolicy: K1GClearPolicy = .init(),
         rtpFactory: @escaping K1GRTPFactory = { link, peer in
             let socket = try await UDPDatagramSocket.open(interfaceIndex: link.interfaceIndex)
             return RTPStream(
@@ -207,6 +208,7 @@ actor K1GSession: DashSessionService {
         self.transport = transport
         self.link = link
         self.timing = timing
+        self.clearPolicy = clearPolicy.forNewSession()
         self.rtpFactory = rtpFactory
         auth = K1GAuth(ssid: ssid)
 
@@ -821,14 +823,14 @@ actor K1GSession: DashSessionService {
                 if acceptanceArtwork != nil {
                     recordAcceptanceArtworkSend(request)
                 }
-                switch request.command {
-                case .routeCard:
-                    if case .guidance(_, let owner) = request.validity { displayedOwner = owner }
-                case .guidanceClearProbe:
-                    displayedOwner = nil
-                default: break
-                }
             #endif
+            switch request.command {
+            case .routeCard:
+                if case .guidance(_, let owner) = request.validity { displayedOwner = owner }
+            case .emptyGuidanceTitle:
+                displayedOwner = nil
+            default: break
+            }
             if let response = request.authResponse {
                 try? auth.markKeySent(response)
             }
@@ -1111,25 +1113,19 @@ actor K1GSession: DashSessionService {
                     try await sendControl(
                         .activeNav(activeNav(from: snapshot.navigation, projectionOn: projectionOn)), validity: validity
                     )
-                    #if DEBUG && os(iOS)
-                        if isCurrent(validity) { return }
-                    #endif
+                    if isCurrent(validity) { return }
                 }
             }
         }
-        #if DEBUG && os(iOS)
-            try await sendClearProbeIfNeeded()
-        #endif
+        try await sendGuidanceClearIfNeeded()
     }
 
-    #if DEBUG && os(iOS)
-        private func sendClearProbeIfNeeded() async throws {
-            guard let owner = displayedOwner, let lifetime = guidance?.clearProbeLifetime(for: owner),
-                acceptingCommands, lifetime.isValid
-            else { return }
-            try await sendControl(.guidanceClearProbe, validity: .guidance(lifetime, owner: owner))
-        }
-    #endif
+    private func sendGuidanceClearIfNeeded() async throws {
+        guard let owner = displayedOwner, acceptingCommands,
+            let lifetime = guidance?.clearLifetime(for: owner, permission: clearPermission)
+        else { return }
+        try await sendControl(.emptyGuidanceTitle, validity: .guidance(lifetime, owner: owner))
+    }
 
     private func sendPeriodicCards() async throws {
         try await sendGuidance(projectionOn: true)
@@ -1436,6 +1432,9 @@ actor K1GSession: DashSessionService {
             case .rejected:
                 authRejectCount += 1
                 auth.reset()
+                clearPolicy = clearPolicy.forNewSession()
+                clearPermission?.invalidate()
+                clearPermission = nil
                 if authRejectCount <= Self.maximumAuthRejects {
                     try await sendControl(.authRequest)
                 } else {
@@ -1460,11 +1459,23 @@ actor K1GSession: DashSessionService {
             eventContinuation.yield(.button(code))
         case .identity(let sub, let cipher):
             let plaintext = try? auth.decryptIdentity(cipher)
+            updateClearPermission(subtype: sub, plaintext: plaintext, source: source)
             eventContinuation.yield(.identity(sub: sub, plaintext: plaintext))
         case .telemetry(let sub, let value):
             eventContinuation.yield(.telemetry(sub: sub, value: value))
         case .unknown:
             break
+        }
+    }
+
+    private func updateClearPermission(subtype: UInt8, plaintext: Data?, source: String) {
+        guard authenticated, auth.confirmed, source == peer else { return }
+        clearPolicy.observe(subtype: subtype, value: plaintext)
+        if clearPolicy.allowsEmptyTitle {
+            if clearPermission == nil { clearPermission = DashCodecGeneration() }
+        } else {
+            clearPermission?.invalidate()
+            clearPermission = nil
         }
     }
 

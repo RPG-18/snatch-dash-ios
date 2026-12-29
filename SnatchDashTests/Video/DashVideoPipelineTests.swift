@@ -233,7 +233,9 @@ struct DashVideoPipelineTests {
         let encoder = PipelineTestEncoder(blockSubmission: point == .submit)
         let sink = PipelineTestDestination()
         let skipped = OSAllocatedUnfairLock(initialState: [Int]())
-        let facts = OSAllocatedUnfairLock(initialState: [AcceptanceVideoFact]())
+        #if DEBUG && os(iOS)
+            let facts = OSAllocatedUnfairLock(initialState: [AcceptanceVideoFact]())
+        #endif
         let schedule = DashFrameSchedule(
             start: {},
             prepare: { timing, _, _ in
@@ -244,7 +246,9 @@ struct DashVideoPipelineTests {
         let source = DashFrameSource(speed: { 1 }, schedule: schedule) { _, _ in true }
         let pipeline = DashVideoPipeline(
             destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
-        await pipeline.setAcceptanceDiagnostics(bind: { _ in }) { _, fact in facts.withLock { $0.append(fact) } }
+        #if DEBUG && os(iOS)
+            await pipeline.setAcceptanceDiagnostics(bind: { _ in }) { _, fact in facts.withLock { $0.append(fact) } }
+        #endif
         var submissions = encoder.submissions.makeAsyncIterator()
         var sleeps = clock.sleeps.makeAsyncIterator()
         try await pipeline.start(source: source)
@@ -259,18 +263,20 @@ struct DashVideoPipelineTests {
         let submitted = point == .submit ? 1 : 0
         #expect(await encoder.attempts.count == submitted)
         #expect(skipped.withLock { $0 } == [4 - submitted])
-        let videoFacts = facts.withLock { $0 }
-        let batches = videoFacts.filter { if case .missedTicks = $0 { true } else { false } }
-        let batch = try #require(batches.first)
-        guard case .missedTicks(let first, let profile, let count, let observed) = batch else { return }
-        #expect(batches.count == 1)
-        #expect(first == .milliseconds((submitted + 1) * 250))
-        #expect(profile == .moving)
-        #expect(count == 4 - submitted)
-        #expect(observed == .seconds(1))
-        #expect(
-            videoFacts.filter { if case .backgroundSample(.frameTick, _) = $0 { true } else { false } }.count
-                == submitted)
+        #if DEBUG && os(iOS)
+            let videoFacts = facts.withLock { $0 }
+            let batches = videoFacts.filter { if case .missedTicks = $0 { true } else { false } }
+            let batch = try #require(batches.first)
+            guard case .missedTicks(let first, let profile, let count, let observed) = batch else { return }
+            #expect(batches.count == 1)
+            #expect(first == .milliseconds((submitted + 1) * 250))
+            #expect(profile == .moving)
+            #expect(count == 4 - submitted)
+            #expect(observed == .seconds(1))
+            #expect(
+                videoFacts.filter { if case .backgroundSample(.frameTick, _) = $0 { true } else { false } }.count
+                    == submitted)
+        #endif
     }
 
     @Test func initialMotionTransitionSurvivesUntilTheFirstTick() async throws {

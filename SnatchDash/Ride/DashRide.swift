@@ -353,11 +353,12 @@ final class DashRide {
                     source = renderer.source
                 }
                 try await connection.setGuidanceSource(
-                    { navigation.dashGuidance(at: $0) }, owner: token, requestID: requestID)
+                    { navigation.dashGuidance(at: $0) }, owner: token, requestID: requestID,
+                    absence: { navigation.guidanceAbsenceLifetime() })
                 let started: Bool
                 #if DEBUG
                     if audited && probeClear {
-                        await connection.enableClearProbe(owner: token) { navigation.clearProbeLifetime() }
+                        await connection.enableClearProbe(owner: token)
                     }
                     if audited {
                         started = try await connection.startAcceptanceRideProjection(

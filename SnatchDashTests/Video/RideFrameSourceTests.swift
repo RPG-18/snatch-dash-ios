@@ -126,6 +126,24 @@ import Testing
         #expect(samples.map(\.measuredAt) == [.seconds(10), .seconds(12)])
     }
 
+    @MainActor @Test func smallBackwardClockCorrectionPreservesMonotonicOrderAndReplayProtection() {
+        let location = RideLocation()
+        let before = Date(timeIntervalSince1970: 100)
+        let after = before.addingTimeInterval(-0.25)
+        let old = fix(at: before, latitude: 51)
+        var samples: [RideLocationSample] = []
+        location.onEvent = { if case .sample(let sample) = $0 { samples.append(sample) } }
+
+        location.receive([old], wall: before, now: .seconds(10))
+        location.receive([fix(at: after, latitude: 52)], wall: after, now: .milliseconds(10_250))
+        location.receive([old], wall: before, now: .milliseconds(10_500))
+        let newer = before.addingTimeInterval(0.25)
+        location.receive([fix(at: newer, latitude: 53)], wall: newer, now: .milliseconds(10_250))
+
+        #expect(samples.map(\.coordinate.latitude) == [51, 52])
+        #expect(samples.map(\.measuredAt) == [.seconds(10), .milliseconds(10_250)])
+    }
+
     @MainActor @Test func locationClockCorrectionRejectsReplayAndAcceptsFreshFixes() {
         let location = RideLocation()
         let before = Date(timeIntervalSince1970: 100)

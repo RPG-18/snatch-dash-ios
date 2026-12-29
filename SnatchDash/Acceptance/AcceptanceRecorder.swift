@@ -99,7 +99,7 @@
 
         private struct MissedTicks {
             let first: Int64
-            let observed: Int64
+            let firstDelay: Duration
             let profile: DashVideoProfile
             let count: Int64
 
@@ -130,7 +130,7 @@
 
             mutating func record(_ batch: MissedTicks, end: Int64? = nil) {
                 if let ticks = batch.intersection(start: background.start, end: end) {
-                    background.recordDelay(.milliseconds(batch.observed - ticks.first))
+                    background.recordDelay(batch.firstDelay - .milliseconds(ticks.first - batch.first))
                 }
                 guard let start = map?.start,
                     let ticks = batch.intersection(start: start, end: mapEnd ?? end)
@@ -236,12 +236,12 @@
         func mapDiagnostics(for scope: Scope) -> RideMapDiagnostics {
             RideMapDiagnostics { [weak self] profile, outcome in
                 RideMapDiagnostics.journal.record(outcome, profile: profile)
+                if case .skipped(.missedWake, _) = outcome { return }
                 guard let self else { return }
                 state.withLock {
                     guard $0.accepting, $0.scope == scope, $0.map != nil else { return }
                     let now = nowMs()
                     $0.map?.record(outcome, profile: profile, at: now)
-                    if case .skipped(.missedWake, _) = outcome { return }
                     $0.background?.map?.record(outcome, profile: profile, at: now)
                 }
             }
@@ -428,6 +428,10 @@
             let owner = Stream(session: session, id: stream)
             state.withLock { state in
                 guard state.accepting, state.liveStream == owner, state.streams[session] == stream else { return }
+                if let start = state.map?.start, let ticks = batch.intersection(start: start, end: nil) {
+                    state.map?.recordMissedTicks(
+                        first: ticks.first, count: ticks.count, step: batch.step, profile: batch.profile)
+                }
                 state.background?.record(batch)
                 for index in state.closedWindows.indices where state.closedWindows[index].stream == owner {
                     let end = state.closedWindows[index].end
@@ -441,10 +445,11 @@
             case .backgroundSample(let stage, let tickDelay):
                 backgroundSample(stage, tickDelay: tickDelay, session: session, stream: stream)
             case .missedTicks(let first, let profile, let count, let observed):
-                let now = nowMs()
-                let delay = Int64(((observed - first) / .milliseconds(1)).rounded(.down))
                 recordMissedTicks(
-                    .init(first: now - delay, observed: now, profile: profile, count: Int64(count)),
+                    .init(
+                        first: AcceptanceJournal.elapsedMilliseconds(first),
+                        firstDelay: observed - first, profile: profile, count: Int64(count)
+                    ),
                     session: session, stream: stream)
             case .started: startStream(.liveStarted, session: session, stream: stream)
             case .encoderRequested(let softwareOnly):

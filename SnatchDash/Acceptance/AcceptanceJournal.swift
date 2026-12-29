@@ -181,7 +181,6 @@
             return URL.applicationSupportDirectory.appending(path: "Acceptance", directoryHint: .isDirectory)
         }()
         fileprivate static let processID = UUID()
-        private static let processOrigin = ContinuousClock.now
         private static let utcFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
         private let root: URL
@@ -200,12 +199,16 @@
             self.root = root
             self.capacity = capacity
             self.onFailure = onFailure
-            _ = Self.processOrigin
+            _ = DashTiming.processOrigin
         }
 
         static func elapsedMilliseconds(at instant: ContinuousClock.Instant) -> Int {
-            let elapsed = processOrigin.duration(to: instant).components
-            return Int(elapsed.seconds) * 1_000 + Int(elapsed.attoseconds / 1_000_000_000_000_000)
+            Int(elapsedMilliseconds(DashTiming.processOrigin.duration(to: instant)))
+        }
+
+        static func elapsedMilliseconds(_ elapsed: Duration) -> Int64 {
+            let parts = elapsed.components
+            return parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
         }
 
         func start(_ header: AcceptanceEvent) async throws {

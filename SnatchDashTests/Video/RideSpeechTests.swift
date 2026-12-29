@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 import ThorMapKit
@@ -21,6 +22,40 @@ import ThorMapKit
         speech.setForeground(true)
         if lateSuspension { speech.handleInterruption(.began, options: [], wasSuspended: true) }
         speech.handleInterruption(.ended, options: .shouldResume, wasSuspended: false)
+        #expect(playback.events == [.stopped])
+        speech.receive(.announce(cue))
+        #expect(playback.events == [.stopped, .played(.arrived)])
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func newCueAfterForegroundWaitsForSystemPermission(_ shouldResume: Bool, _ cancelled: Bool) {
+        let cue = RideVoiceCue(context: .arrival(UUID()), content: .arrived)
+        let playback = SpeechProbe()
+        let speech = RideSpeechSession(playback: playback, isCurrent: { $0 == cue })
+        speech.setForeground(true)
+        speech.handleInterruption(.began, options: [], wasSuspended: false)
+        speech.setForeground(false)
+        speech.setForeground(true)
+        speech.receive(.announce(cue))
+        #expect(playback.events == [.stopped])
+        if cancelled { speech.receive(.clear) }
+        let options: AVAudioSession.InterruptionOptions = shouldResume ? .shouldResume : []
+        speech.handleInterruption(.ended, options: options, wasSuspended: false)
+        speech.handleInterruption(.ended, options: options, wasSuspended: false)
+        if cancelled {
+            #expect(playback.events == [.stopped, .stopped])
+        } else {
+            #expect(playback.events == (shouldResume ? [.stopped, .played(.arrived)] : [.stopped]))
+        }
+    }
+
+    @Test func foregroundRecoversFromSuspensionWithoutSystemEnd() {
+        let cue = RideVoiceCue(context: .arrival(UUID()), content: .arrived)
+        let playback = SpeechProbe()
+        let speech = RideSpeechSession(playback: playback, isCurrent: { $0 == cue })
+        speech.handleInterruption(.began, options: [], wasSuspended: true)
+        speech.receive(.announce(cue))
+        speech.setForeground(true)
         #expect(playback.events == [.stopped])
         speech.receive(.announce(cue))
         #expect(playback.events == [.stopped, .played(.arrived)])

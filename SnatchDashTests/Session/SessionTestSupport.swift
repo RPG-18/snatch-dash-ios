@@ -506,6 +506,7 @@ struct ReadySessionHarness {
     let clock: SessionTestClock
     let events: SessionEventLog
     let collector: Task<Void, Never>
+    let identityKey: Data?
     var sentCount: Int
 }
 
@@ -525,6 +526,8 @@ func makeReadySession(
     guidanceFeed: K1GGuidanceFeed? = nil,
     exponentFirst: Bool = false,
     rtpLog: RTPPacketLog? = nil,
+    clearPolicy: K1GClearPolicy = .init(),
+    identityPeer: TestRSAKeyPair? = nil,
     customRTPFactory: K1GRTPFactory? = nil
 ) async throws -> ReadySessionHarness {
     let clock = SessionTestClock()
@@ -556,6 +559,7 @@ func makeReadySession(
         transport: transport,
         link: link,
         timing: clock.timing,
+        clearPolicy: clearPolicy,
         rtpFactory: factory
     )
     await session.setGuidanceFeed(guidanceFeed)
@@ -579,19 +583,23 @@ func makeReadySession(
     )
 
     var keyParts: [(UInt8, UInt8, Data)] = [
-        (0x07, 0x00, sessionTestModulus),
-        (0x07, 0x03, sessionTestExponent),
+        (0x07, 0x00, identityPeer?.modulus ?? sessionTestModulus),
+        (0x07, 0x03, identityPeer?.exponent ?? sessionTestExponent),
     ]
     if exponentFirst { keyParts.reverse() }
     for part in keyParts {
         await transport.deliver(incomingPacket([part]))
     }
-    await permitTLV(
-        type: 0x08,
-        subtype: 0x00,
-        transport: transport,
-        sentCount: &sentCount
-    )
+    let response = await permitTLV(type: 0x08, subtype: 0x00, transport: transport, sentCount: &sentCount)
+    let identityKey: Data?
+    if let identityPeer {
+        let fields = try K1GPacket.parseIncoming(response.data)
+        let encrypted = try #require(fields.last)
+        let plaintext = try identityPeer.decrypt(encrypted.value)
+        identityKey = Data(plaintext.suffix(32))
+    } else {
+        identityKey = nil
+    }
     await transport.deliver(incomingPacket([(0x07, 0x01, Data([0x01]))]))
 
     let nav = K1GScripts.enterNavMode()
@@ -635,6 +643,7 @@ func makeReadySession(
         clock: clock,
         events: eventLog,
         collector: collector,
+        identityKey: identityKey,
         sentCount: sentCount
     )
 }

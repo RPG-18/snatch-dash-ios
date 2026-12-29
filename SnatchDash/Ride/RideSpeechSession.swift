@@ -38,6 +38,8 @@ final class RideSpeechPlayer {
         playback.stop()
     }
 
+    func discardPending() { pending = nil }
+
     func endInterruption(shouldResume: Bool) {
         guard interrupted else { return }
         interrupted = false
@@ -52,6 +54,7 @@ final class RideSpeechSession {
     private let player: RideSpeechPlayer
     private var observer: (any NSObjectProtocol)?
     private var foreground = false
+    private var ordinaryInterruption = false
 
     init(playback: (any RideSpeechPlayback)?, isCurrent: @escaping @MainActor (RideVoiceCue) -> Bool) {
         player = RideSpeechPlayer(playback: playback ?? SystemRideSpeech(), isCurrent: isCurrent)
@@ -77,7 +80,12 @@ final class RideSpeechSession {
     func setForeground(_ active: Bool) {
         guard active != foreground else { return }
         foreground = active
-        if active { player.endInterruption(shouldResume: false) }
+        guard active else { return }
+        if ordinaryInterruption {
+            player.discardPending()
+        } else {
+            player.endInterruption(shouldResume: false)
+        }
     }
 
     func handleInterruption(
@@ -85,8 +93,14 @@ final class RideSpeechSession {
     ) {
         switch type {
         case .began:
-            if !(wasSuspended && foreground) { player.beginInterruption() }
+            if wasSuspended {
+                if !foreground { player.beginInterruption() }
+            } else {
+                ordinaryInterruption = true
+                player.beginInterruption()
+            }
         case .ended:
+            ordinaryInterruption = false
             player.endInterruption(shouldResume: options.contains(.shouldResume))
         @unknown default: break
         }

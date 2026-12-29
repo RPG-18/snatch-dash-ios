@@ -362,9 +362,12 @@
                 recorder.video(.backgroundSample(.encodedAU), session: session, stream: stream)
                 recorder.wire(.backgroundSample(.rtpTX), session: session)
                 recorder.wire(.backgroundSample(.rtpTX), session: UUID())
-                map.record(.skipped(.missedWake, count: 3), profile: .moving)
                 map.record(.skipped(.noBuffer, count: 1), profile: .moving)
                 clock.withLock { $0 = 1000 }
+                map.record(.skipped(.missedWake, count: 3), profile: .moving)
+                recorder.video(
+                    .missedTicks(first: .milliseconds(250), profile: .moving, count: 3, observed: .milliseconds(1000)),
+                    session: session, stream: stream)
                 recorder.record(.rideStopped, scope: scope)
                 recorder.video(.ended(failed: false), session: session, stream: stream)
                 recorder.finishRideMap(scope: scope)
@@ -376,7 +379,7 @@
                         "durationMs": 1000, "movingPlanned": 24, "movingSkipped": 4,
                         "movingP95AgeMs": 250, "movingMaxAgeMs": 499,
                         "prepared": 1, "preparedMaxSilenceMs": 900, "selected": 21, "selectedMaxSilenceMs": 800,
-                        "repeated": 1, "repeatedMaxSilenceMs": 900, "skipped": 4, "skippedMaxSilenceMs": 800,
+                        "repeated": 1, "repeatedMaxSilenceMs": 900, "skipped": 4, "skippedMaxSilenceMs": 250,
                         "encoded": 1, "encodedMaxSilenceMs": 800, "rtpPackets": 1, "rtpPacketsMaxSilenceMs": 800,
                         "skip_missedWake": 3, "skip_noBuffer": 1,
                     ])
@@ -389,7 +392,8 @@
             }
         }
 
-        @Test func lateMissedTicksAreClippedToEachClosedLockWindowWithoutInventingFrames() async throws {
+        @Test(arguments: [false, true])
+        func lateMissedTicksAreClippedToEachClosedLockWindowWithoutInventingFrames(_ fractional: Bool) async throws {
             let clock = OSAllocatedUnfairLock(initialState: Int64(0))
             try await withRun(nowMs: { clock.withLock { $0 } }) { journal, recorder in
                 let scope = recorder.begin(.lockLive)
@@ -408,7 +412,8 @@
                 recorder.record(.foreground)
 
                 let late = AcceptanceVideoFact.missedTicks(
-                    first: .milliseconds(4250), profile: .moving, count: 4, observed: .milliseconds(5250))
+                    first: .microseconds(fractional ? 250_900 : 250_000), profile: .moving, count: 4,
+                    observed: .microseconds(fractional ? 1_250_100 : 1_250_000))
                 recorder.video(late, session: session, stream: UUID())
                 map.record(.skipped(.missedWake, count: 4), profile: .moving)
                 recorder.video(late, session: session, stream: stream)
@@ -424,19 +429,52 @@
                 try #require(background.count == 2)
                 #expect(background.map { $0.details.counts["window"] } == [1, 2])
                 #expect(background.map { $0.details.counts["frameTick"] } == [0, 0])
-                #expect(background.map { $0.details.counts["maxTickDelayMs"] } == [1000, 500])
+                #expect(
+                    background.map { $0.details.counts["maxTickDelayMs"] } == (fractional ? [999, 499] : [1000, 500]))
                 let maps = snapshot.events.filter { $0.event == AcceptanceFact.mapDiagnostics.rawValue }
                 try #require(maps.count == 3)
                 #expect(maps.map { $0.details.counts["skip_missedWake"] } == [1, 2, 4])
                 #expect(maps.map { $0.details.counts["startMs"] } == [0, 750, nil])
                 #expect(maps.map { $0.details.counts["movingP95AgeMs"] } == [nil, nil, 180])
-                #expect(maps.prefix(2).map { $0.details.counts["skippedMaxSilenceMs"] } == [250, 250])
+                #expect(maps.map { $0.details.counts["skippedMaxSilenceMs"] } == [250, 250, 250])
                 #expect(maps.map { $0.details.flags["lockWindow"] } == [true, true, nil])
                 let exported = try JSONDecoder().decode(AcceptanceEvent.self, from: JSONEncoder().encode(maps[1]))
                 #expect(exported.details.counts == maps[1].details.counts)
                 let report = AcceptanceReport.render(snapshot)
                 #expect(report.contains("Фоновая диагностика · Блокировка №1"))
                 #expect(report.contains("Сводка карты (локальные стадии) · Блокировка №2"))
+            }
+        }
+
+        @Test(arguments: [499, 500])
+        func lateMissedTickUsesTheScheduledDeadlineAtTheLockBoundary(_ first: Int) async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Int64(0))
+            try await withRun(nowMs: { clock.withLock { $0 } }) { journal, recorder in
+                let scope = recorder.begin(.lockLive)
+                let session = UUID(), stream = UUID()
+                recorder.record(.rideRequested, details: .init(flags: ["map": true]), scope: scope)
+                recorder.video(.started, session: session, stream: stream)
+                recorder.record(.locking)
+                recorder.record(.background)
+                clock.withLock { $0 = 500 }
+                recorder.record(.foreground)
+                clock.withLock { $0 = 751 }
+                recorder.video(
+                    .missedTicks(first: .milliseconds(first), profile: .moving, count: 1, observed: .milliseconds(749)),
+                    session: session, stream: stream)
+                recorder.video(.ended(failed: false), session: session, stream: stream)
+                recorder.finishRideMap(scope: scope)
+
+                let snapshot = try await journal.snapshot(runID: recorder.runID)
+                let background = try #require(
+                    snapshot.events.first { $0.event == AcceptanceFact.backgroundDiagnostics.rawValue })
+                let map = try #require(
+                    snapshot.events.first {
+                        $0.event == AcceptanceFact.mapDiagnostics.rawValue && $0.details.flags["lockWindow"] == true
+                    })
+                #expect(background.details.counts["maxTickDelayMs"] == (first == 499 ? 250 : nil))
+                #expect(map.details.counts["skipped"] == (first == 499 ? 1 : 0))
+                #expect(map.details.counts["selected"] == 0)
             }
         }
 

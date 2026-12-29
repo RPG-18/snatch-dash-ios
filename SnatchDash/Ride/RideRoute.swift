@@ -84,8 +84,9 @@ struct RideRoute: Sendable {
             let direction: Bool?
             switch section.turn {
             case .enterRoundabout:
-                entry = (maneuvers.count, index)
-                direction = Self.clockwise(geometry, from: index, endSegment: section.endSegment)
+                let firstArcSegment = fraction == 1 ? index + 1 : index
+                entry = (maneuvers.count, firstArcSegment)
+                direction = Self.clockwise(geometry, from: firstArcSegment, endSegment: section.endSegment)
             case .leaveRoundabout:
                 let last = fraction == 0 ? index - 1 : index
                 direction = Self.clockwise(geometry, from: entry?.segment ?? preceding, endSegment: last)

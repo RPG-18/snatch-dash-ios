@@ -216,14 +216,12 @@ actor RideNavigation {
 
     nonisolated func sceneGeneration() -> DashCodecGeneration { published.withLock { $0.sceneGeneration } }
 
-    #if DEBUG && os(iOS)
-        nonisolated func clearProbeLifetime() -> DashCodecGeneration? {
-            published.withLock {
-                guard $0.mode != .idle, $0.progress == nil else { return nil }
-                return $0.maneuverGeneration
-            }
+    nonisolated func guidanceAbsenceLifetime() -> DashCodecGeneration? {
+        published.withLock {
+            guard $0.mode != .idle, $0.progress == nil else { return nil }
+            return $0.maneuverGeneration
         }
-    #endif
+    }
 
     func mapEngine() throws -> ThorMapEngine {
         if let routeEngine { return routeEngine }

@@ -70,16 +70,22 @@ test: thormap
 
 coverage: thormap
 	@set -eu; \
+	  set -- $(TEST_ARGS); \
+	  partial=no; for arg do case "$$arg" in \
+	    -only-testing|-only-testing:*|-skip-testing|-skip-testing:*|-only-test-configuration|-skip-test-configuration) partial=yes;; \
+	  esac; done; \
 	  mkdir -p build/coverage; \
 	  run=$$(mktemp -d build/coverage/run.XXXXXX); \
 	  result="$$run/SnatchDash.xcresult"; \
 	  printf 'Result bundle: %s\n' "$$result"; \
-	  $(XCODE_TEST) $(TEST_ARGS) -enableCodeCoverage YES -resultBundlePath "$$result" test; \
+	  $(XCODE_TEST) "$$@" -enableCodeCoverage YES -resultBundlePath "$$result" test; \
 	  xcrun xccov view --report --only-targets "$$result"; \
-	  $(if $(filter -only-testing -only-testing:% -skip-testing -skip-testing:% -only-test-configuration -skip-test-configuration,$(TEST_ARGS)),\
-	    printf '%s\n' 'Partial test run: coverage threshold not applied',\
+	  if [ "$$partial" = yes ]; then \
+	    printf '%s\n' 'Partial test run: coverage threshold not applied'; \
+	  else \
 	    xcrun xccov view --report --json "$$result" > "$$run/coverage.json"; \
-	    jq -ers -f tools/check-coverage.jq < "$$run/coverage.json")
+	    jq -ers -f tools/check-coverage.jq < "$$run/coverage.json"; \
+	  fi
 
 # Keep checks ahead of the build even when make is invoked with -j.
 ci: check

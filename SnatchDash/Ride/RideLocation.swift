@@ -118,7 +118,8 @@ final class RideLocation: NSObject, RideLocationProviding, CLLocationManagerDele
             let elapsed: Duration = now - receipt.monotonic
             let parts = elapsed.components
             let elapsedSeconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-            if abs(wall.timeIntervalSince(receipt.wall) - elapsedSeconds) >= 1 {
+            if abs(wall.timeIntervalSince(receipt.wall) - elapsedSeconds) >= 1 || latest.map({ $0.wall > wall }) == true
+            {
                 // A wall-clock correction changes date ordering but not the last delivered monotonic instant.
                 latest?.wall = .distantPast
                 self.receipt = (wall, now)

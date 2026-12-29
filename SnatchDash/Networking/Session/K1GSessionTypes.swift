@@ -65,28 +65,66 @@ enum K1GSessionError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+struct K1GClearPolicy: Sendable {
+    struct Firmware: Sendable {
+        let modelSubtype: UInt8
+        let model: Data
+        let versionSubtype: UInt8
+        let version: Data
+    }
+
+    static let verified: [Firmware] = []
+
+    private let verified: [Firmware]
+    private var matches: [(model: Bool, version: Bool)]
+
+    init(verified: [Firmware] = Self.verified) {
+        self.verified = verified
+        matches = Array(repeating: (false, false), count: verified.count)
+    }
+
+    func forNewSession() -> Self { .init(verified: verified) }
+
+    mutating func observe(subtype: UInt8, value: Data?) {
+        for index in verified.indices {
+            let rule = verified[index]
+            if subtype == rule.modelSubtype {
+                matches[index].model = !rule.model.isEmpty && value == rule.model
+            }
+            if subtype == rule.versionSubtype {
+                matches[index].version = !rule.version.isEmpty && value == rule.version
+            }
+        }
+    }
+
+    var allowsEmptyTitle: Bool {
+        verified.indices.contains {
+            matches[$0].model && matches[$0].version && verified[$0].modelSubtype != verified[$0].versionSubtype
+        }
+    }
+}
+
 typealias K1GGuidanceSource = @Sendable (Date) -> K1GGuidanceSnapshot?
 
 final class K1GGuidanceFeed: Sendable {
-    #if DEBUG && os(iOS)
-        typealias ClearProbe = @Sendable () -> DashCodecGeneration?
-    #endif
+    typealias GuidanceAbsence = @Sendable () -> DashCodecGeneration?
 
     private struct Binding: Sendable {
         let owner: UUID
+        let absence: GuidanceAbsence?
         let source: K1GGuidanceSource
         let lifetime = DashCodecGeneration()
         #if DEBUG && os(iOS)
-            var clearProbe: ClearProbe?
+            var probeEnabled = false
         #endif
     }
 
     private let binding = OSAllocatedUnfairLock<Binding?>(initialState: nil)
 
-    func bind(owner: UUID, source: @escaping K1GGuidanceSource) {
+    func bind(owner: UUID, absence: GuidanceAbsence? = nil, source: @escaping K1GGuidanceSource) {
         binding.withLock {
             $0?.lifetime.invalidate()
-            $0 = Binding(owner: owner, source: source)
+            $0 = Binding(owner: owner, absence: absence, source: source)
         }
     }
 
@@ -115,20 +153,25 @@ final class K1GGuidanceFeed: Sendable {
     }
 
     #if DEBUG && os(iOS)
-        func enableClearProbe(owner: UUID, source: @escaping ClearProbe) {
+        func enableClearProbe(owner: UUID) {
             binding.withLock {
                 guard $0?.owner == owner else { return }
-                $0?.clearProbe = source
+                $0?.probeEnabled = true
             }
         }
-
-        func clearProbeLifetime(for owner: UUID) -> DashCodecGeneration? {
-            guard let current = binding.withLock({ $0 }), current.owner == owner,
-                let absence = current.clearProbe?(), current.lifetime.isValid
-            else { return nil }
-            return DashCodecGeneration(codec: current.lifetime, scene: absence)
-        }
     #endif
+
+    func clearLifetime(for owner: UUID, permission: DashCodecGeneration?) -> DashCodecGeneration? {
+        guard let current = binding.withLock({ $0 }), current.owner == owner,
+            let absence = current.absence?(), absence.isValid, current.lifetime.isValid
+        else { return nil }
+        #if DEBUG && os(iOS)
+            if current.probeEnabled { return DashCodecGeneration(codec: current.lifetime, scene: absence) }
+        #endif
+        guard let permission, permission.isValid else { return nil }
+        let lifetime = DashCodecGeneration(codec: current.lifetime, scene: absence)
+        return DashCodecGeneration(codec: permission, scene: lifetime)
+    }
 }
 
 struct K1GGuidanceSnapshot: Sendable {

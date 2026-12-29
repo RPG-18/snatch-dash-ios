@@ -277,10 +277,13 @@ actor DashConnection {
         }
     }
 
-    func setGuidanceSource(_ source: @escaping K1GGuidanceSource, owner: UUID, requestID: UUID) throws {
+    func setGuidanceSource(
+        _ source: @escaping K1GGuidanceSource, owner: UUID, requestID: UUID,
+        absence: K1GGuidanceFeed.GuidanceAbsence? = nil
+    ) throws {
         try Task.checkCancellation()
         guard desired, snapshot.requestID == requestID else { throw CancellationError() }
-        guidance.bind(owner: owner, source: source)
+        guidance.bind(owner: owner, absence: absence, source: source)
     }
 
     private func resetGuidance() {
@@ -293,9 +296,9 @@ actor DashConnection {
     }
 
     #if DEBUG && os(iOS)
-        func enableClearProbe(owner: UUID, source: @escaping K1GGuidanceFeed.ClearProbe) {
+        func enableClearProbe(owner: UUID) {
             guard !Task.isCancelled else { return }
-            guidance.enableClearProbe(owner: owner, source: source)
+            guidance.enableClearProbe(owner: owner)
         }
     #endif
 

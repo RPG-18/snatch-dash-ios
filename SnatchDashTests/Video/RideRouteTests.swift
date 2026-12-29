@@ -8,25 +8,33 @@ import ThorMapKit
     func roundaboutUsesTheSameArcForEntryAndExit(_ clockwise: Bool) throws {
         let side = clockwise ? -0.001 : 0.001
         let points = [
-            GeoPoint(latitude: 0, longitude: -0.001),
+            GeoPoint(latitude: -side, longitude: 0),
             GeoPoint(latitude: 0, longitude: 0),
             GeoPoint(latitude: 0, longitude: 0.001),
-            GeoPoint(latitude: side, longitude: 0.001),
             GeoPoint(latitude: side, longitude: 0.002),
-            GeoPoint(latitude: 2 * side, longitude: 0.002),
+            GeoPoint(latitude: 2 * side, longitude: 0.003),
         ]
-        let entry = RideRoute.Section(
-            segment: 1, fraction: 0, endSegment: 3, turn: .enterRoundabout, roadName: nil, roundaboutExit: 1)
         let exit = RideRoute.Section(
-            segment: 3, fraction: 0, endSegment: 4, turn: .leaveRoundabout, roadName: nil, roundaboutExit: 1)
+            segment: 3, fraction: 0, endSegment: 3, turn: .leaveRoundabout, roadName: nil, roundaboutExit: 1)
         let initial = RideRoute.Section(
             segment: 0, fraction: 0, endSegment: 1, turn: .straight, roadName: nil, roundaboutExit: nil)
-        let route = try #require(
-            RideRoute(
-                geometry: points, sections: [initial, entry, exit], traffic: [], providerMeters: 500,
-                secondsWithTraffic: 150))
-        #expect(route.maneuvers.prefix(2).map(\.clockwise) == [clockwise, clockwise])
-        #expect(route.maneuvers.prefix(2).map(\.roundaboutExit) == [1, 1])
+        let noArc = RideRoute.Section(
+            segment: 3, fraction: 1, endSegment: 3, turn: .enterRoundabout, roadName: nil, roundaboutExit: 1)
+        let glyph: UInt8 = clockwise ? 0x0B : 0x32
+        for (segment, fraction) in [(0, 1.0), (1, 0.0)] {
+            let entry = RideRoute.Section(
+                segment: segment, fraction: fraction, endSegment: 2, turn: .enterRoundabout, roadName: nil,
+                roundaboutExit: 1)
+            let route = try #require(
+                RideRoute(
+                    geometry: points, sections: [initial, entry, exit, noArc], traffic: [], providerMeters: 500,
+                    secondsWithTraffic: 150))
+            #expect(route.maneuvers.prefix(2).map(\.clockwise) == [clockwise, clockwise])
+            #expect(route.maneuvers.prefix(2).map(\.dashGlyph) == [glyph, glyph])
+            #expect(route.maneuvers[0].coordinate == points[1])
+            #expect(route.maneuvers[0].metersAlongRoute == route.cumulativeMeters[1])
+            #expect(route.maneuvers[2].clockwise == nil)
+        }
     }
 
     @Test func preservesGeometryAndTrafficAndUsesSectionFractionsForTurns() throws {

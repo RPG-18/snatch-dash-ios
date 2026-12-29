@@ -51,6 +51,19 @@ import os
         }
         let buffer = try makePaddedBuffer()
         let schedule = try #require(map.source(for: ride).schedule)
+        let preparations = OSAllocatedUnfairLock(initialState: 0)
+        let selection = DashFrameSchedule(
+            start: schedule.start,
+            prepare: { timing, deadline, profile in
+                let miss =
+                    archives == .covered
+                    && preparations.withLock {
+                        $0 += 1
+                        return $0 == 1
+                    }
+                try await schedule.prepare(timing, miss ? timing.now() - .milliseconds(1) : deadline, profile)
+            },
+            beginTick: schedule.beginTick, finishTick: schedule.finishTick, stop: schedule.stop)
         try schedule.start()
         do {
             let expected: FrameKind =
@@ -59,7 +72,8 @@ import os
                 case .waiting: .statusOnly
                 default: .navigationOnly
                 }
-            let info = try await select(expected, map: map, schedule: schedule, buffer: buffer, timing: timing)
+            let info = try await select(expected, map: map, schedule: selection, buffer: buffer, timing: timing)
+            if archives == .covered { #expect(preparations.withLock { $0 } >= 2) }
             #expect(info.kind == expected)
             #expect(info.riderState == (archives == .waiting ? .lost : .available))
             #expect(info.guidance == .freeRide)
@@ -292,41 +306,66 @@ import os
             let encoder = DashVideoEncoder { session, buffer, pts, properties, flags, handler in
                 callback.encode(session, buffer, pts, properties, flags, handler)
             }
-            let output = AsyncStream<(Data, EncodedAccessUnit)>.makeStream()
-            let configuration = OSAllocatedUnfairLock(initialState: Data())
+            let output = AsyncStream<(Int, Data, EncodedAccessUnit)>.makeStream(bufferingPolicy: .bufferingOldest(16))
+            let deliveries = AsyncStream<Duration>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let delivery = OSAllocatedUnfairLock(initialState: (configuration: Data(), phase: 0))
             let destination = DashVideoDestination(
-                start: {}, stop: { output.continuation.finish() },
+                start: {},
+                stop: {
+                    output.continuation.finish()
+                    deliveries.continuation.finish()
+                },
                 configure: { bytes in
-                    configuration.withLock { $0 = bytes }
+                    delivery.withLock { $0.configuration = bytes }
                     return true
                 },
                 enqueue: { unit in
-                    output.continuation.yield((configuration.withLock { $0 }, unit))
+                    delivery.withLock {
+                        #expect(unit.codecGeneration?.isValid == true)
+                        if case .dropped = output.continuation.yield(($0.phase, $0.configuration, unit)) {
+                            Issue.record("Frame delivery overflowed")
+                        }
+                        deliveries.continuation.yield(unit.presentationTime)
+                    }
                     return .accepted
                 })
             let pipeline = DashVideoPipeline(destination: destination, encoderFactory: { encoder })
             var frames = output.stream.makeAsyncIterator()
+            var delivered = deliveries.stream.makeAsyncIterator()
             var held = callback.held.makeAsyncIterator()
             try await pipeline.start(source: map.source(for: ride))
             do {
-                let red = try #require(await frames.next())
+                let red = try await frame(in: 0, from: &frames)
+                let oldGeneration = try #require(red.1.codecGeneration)
                 callback.arm()
                 try #require(await held.next() != nil)
-                let oldGeneration = try #require(red.1.codecGeneration)
+                callback.release()
+                // Keep a delivered frame of the old phase queued while revoking a different, held frame.
+                var queuedPTS = try #require(await delivered.next())
+                while queuedPTS <= red.1.presentationTime {
+                    queuedPTS = try #require(await delivered.next())
+                }
+                callback.arm()
+                try #require(await held.next() != nil)
 
                 await projectionFix(origin, navigation: navigation)
                 try await choose(north, navigation: navigation, updates: &updates)
                 #expect(!oldGeneration.isValid)
+                delivery.withLock { $0.phase = 1 }
                 callback.release()
-                let green = try #require(await frames.next())
-                #expect(green.1.codecGeneration?.isValid == true)
-                #expect(green.1.presentationTime > red.1.presentationTime)
-                #expect(green.1.isKeyFrame)
+                let queued = try #require(await frames.next())
+                #expect(queued.0 == 0)
+                #expect(queued.2.codecGeneration?.isValid == false)
+                let green = try await frame(in: 1, from: &frames)
+                #expect(green.1.presentationTime > queued.2.presentationTime)
 
+                callback.arm()
+                try #require(await held.next() != nil)
                 await navigation.receive(.command(.cancel))
-                let clear = try #require(await frames.next())
-                #expect(clear.1.codecGeneration?.isValid == true)
-                #expect(clear.1.isKeyFrame)
+                delivery.withLock { $0.phase = 2 }
+                callback.release()
+                let clear = try await frame(in: 2, from: &frames)
+                #expect(clear.1.presentationTime > green.1.presentationTime)
 
                 let redPixels = try Self.decode(
                     configuration: red.0, accessUnit: red.1.annexB, sample: Self.routePixels)
@@ -349,6 +388,17 @@ import os
             }
             await pipeline.stop()
             await navigation.stop()
+        }
+
+        private func frame(
+            in phase: Int, from frames: inout AsyncStream<(Int, Data, EncodedAccessUnit)>.Iterator
+        ) async throws -> (Data, EncodedAccessUnit) {
+            var next = try #require(await frames.next())
+            while next.0 < phase { next = try #require(await frames.next()) }
+            try #require(next.0 == phase)
+            #expect(next.2.codecGeneration?.isValid == true)
+            #expect(next.2.isKeyFrame)
+            return (next.1, next.2)
         }
 
         private func projectionFix(_ origin: GeoPoint, navigation: RideNavigation) async {
@@ -507,21 +557,23 @@ import os
         _ expected: FrameKind, map: RideMapSource, schedule: DashFrameSchedule, buffer: CVPixelBuffer,
         timing: DashTiming
     ) async throws -> FrameInfo {
-        let deadline = timing.now() + .milliseconds(150)
-        try await schedule.prepare(timing, deadline, .moving)
-        try await timing.sleep(max(.zero, deadline - timing.now()))
-        var result: FrameInfo?
-        let limit = deadline + .milliseconds(220)
-        repeat {
-            schedule.beginTick(.moving, false)
-            if case .frame(let info) = try map.select(into: buffer) {
-                result = info
-                if info.kind == expected { return info }
+        let limit = timing.now() + .seconds(2)
+        var match: FrameInfo?
+        while match == nil {
+            let deadline = timing.now() + .milliseconds(150)
+            guard deadline <= limit else { break }
+            try await schedule.prepare(timing, deadline, .moving)
+            try await timing.sleep(max(.zero, deadline - timing.now()))
+            guard timing.now() <= limit else { break }
+            do {
+                schedule.beginTick(.moving, false)
+                defer { schedule.finishTick() }
+                if case .frame(let info) = try map.select(into: buffer), info.kind == expected {
+                    match = info
+                }
             }
-            schedule.finishTick()
-            try await timing.sleep(.milliseconds(20))
-        } while timing.now() < limit
-        return try #require(result)
+        }
+        return try #require(match, "Expected \(expected) within the frame selection deadline")
     }
 
     private func makePaddedBuffer() throws -> CVPixelBuffer {

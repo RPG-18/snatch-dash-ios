@@ -64,9 +64,7 @@ enum K1GCommand: Sendable, Equatable {
     case heartbeat(tempC: Int = 25, musicVolume: UInt8 = 0x13, callVolume: UInt8 = 0x19)
     case routeCard(K1GRouteCard)
     case activeNav(K1GActiveNav)
-    #if DEBUG && os(iOS)
-        case guidanceClearProbe
-    #endif
+    case emptyGuidanceTitle
 
     case nowPlaying(title: String, album: String, artist: String)
     case mediaActive(Bool)

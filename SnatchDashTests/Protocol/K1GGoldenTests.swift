@@ -71,14 +71,12 @@ struct K1GGoldenTests {
         )
     }
 
-    #if DEBUG && os(iOS)
-        @Test func guidanceClearProbeContainsOnlyAnEmptyTitle() throws {
-            let datagram = try K1GCodec.encode(.guidanceClearProbe)
-            let fields = try K1GPacket.parseIncoming(datagram)
-            #expect(fields.count == 2)  // Envelope plus one title TLV.
-            #expect(fields.last == K1GTLV(type: 0x05, subtype: 0x01, bytes: 0x00))
-        }
-    #endif
+    @Test func emptyGuidanceTitleContainsOnlyTheTitleTLV() throws {
+        let datagram = try K1GCodec.encode(.emptyGuidanceTitle)
+        let fields = try K1GPacket.parseIncoming(datagram)
+        #expect(fields.count == 2)  // Envelope plus one title TLV.
+        #expect(fields.last == K1GTLV(type: 0x05, subtype: 0x01, bytes: 0x00))
+    }
 
     @Test("Route and active navigation match captured cards")
     func navigationCards() throws {

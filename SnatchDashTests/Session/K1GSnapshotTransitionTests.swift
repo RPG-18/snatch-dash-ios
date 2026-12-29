@@ -1,9 +1,56 @@
+import CommonCrypto
 import Foundation
 import Testing
 @testable import SnatchDash
 
 @Suite("K1G snapshot transitions")
 struct K1GSnapshotTransitionTests {
+    private static let firmware = K1GClearPolicy.Firmware(
+        modelSubtype: 0xF1, model: Data("test-model".utf8),
+        versionSubtype: 0xF2, version: Data("test-version".utf8))
+
+    @Test(arguments: [false, true])
+    func firmwareRequiresBothExactFieldsInEitherOrder(_ versionFirst: Bool) {
+        let rule = Self.firmware
+        let model = (rule.modelSubtype, rule.model)
+        let version = (rule.versionSubtype, rule.version)
+        let (first, second) = versionFirst ? (version, model) : (model, version)
+        var policy = K1GClearPolicy(verified: [rule])
+        var unverified = K1GClearPolicy()
+
+        policy.observe(subtype: first.0, value: first.1)
+        #expect(!policy.allowsEmptyTitle)
+        policy.observe(subtype: second.0, value: second.1 + Data([0]))
+        #expect(!policy.allowsEmptyTitle)
+        policy.observe(subtype: second.0, value: second.1)
+        #expect(policy.allowsEmptyTitle)
+        #expect(!policy.forNewSession().allowsEmptyTitle)
+        policy.observe(subtype: first.0, value: nil)
+        #expect(!policy.allowsEmptyTitle)
+
+        unverified.observe(subtype: model.0, value: model.1)
+        unverified.observe(subtype: version.0, value: version.1)
+        #expect(!unverified.allowsEmptyTitle)
+    }
+
+    @Test func firmwareCannotCombineRulesOrUseOneSubtypeForBothFields() {
+        let rule = Self.firmware
+        let otherVersion = Data("other-version".utf8)
+        let other = K1GClearPolicy.Firmware(
+            modelSubtype: rule.modelSubtype, model: Data("other-model".utf8),
+            versionSubtype: rule.versionSubtype, version: otherVersion)
+        let sameSubtype = K1GClearPolicy.Firmware(
+            modelSubtype: rule.modelSubtype, model: rule.model, versionSubtype: rule.modelSubtype, version: rule.model)
+        let emptyReference = K1GClearPolicy.Firmware(
+            modelSubtype: rule.modelSubtype, model: rule.model, versionSubtype: rule.versionSubtype, version: Data())
+        var policy = K1GClearPolicy(verified: [rule, other, sameSubtype, emptyReference])
+        policy.observe(subtype: rule.modelSubtype, value: rule.model)
+        policy.observe(subtype: rule.versionSubtype, value: otherVersion)
+        #expect(!policy.allowsEmptyTitle)
+        policy.observe(subtype: rule.versionSubtype, value: Data())
+        #expect(!policy.allowsEmptyTitle)
+    }
+
     @Test("periodic cards send current guidance without video and clear a disappeared call once")
     func currentCardsAndCallClear() async throws {
         let rtp = RTPPacketLog()
@@ -93,14 +140,26 @@ struct K1GSnapshotTransitionTests {
         current.collector.cancel()
     }
 
-    @Test("Without a displayed card neither navigation nor an enabled probe is sent", arguments: [false, true])
-    func connectionWithoutGuidanceDoesNotSendCards(_ probe: Bool) async throws {
+    enum Clearance: CaseIterable, Sendable {
+        case unverified, firmware
+        #if DEBUG && os(iOS)
+            case probe
+        #endif
+    }
+
+    @Test("Without a displayed card no guidance packet is sent", arguments: Clearance.allCases)
+    func connectionWithoutGuidanceDoesNotSendCards(_ clearance: Clearance) async throws {
         let feed = K1GGuidanceFeed()
         let owner = UUID()
         let absence = DashCodecGeneration()
-        feed.bind(owner: owner) { _ in nil }
-        if probe { feed.enableClearProbe(owner: owner) { absence } }
-        var harness = try await makeReadySession()
+        feed.bind(owner: owner, absence: { absence }) { _ in nil }
+        #if DEBUG && os(iOS)
+            if clearance == .probe { feed.enableClearProbe(owner: owner) }
+        #endif
+        var harness = try await makeReadySession(
+            clearPolicy: .init(verified: [Self.firmware]),
+            identityPeer: clearance == .firmware ? try TestRSAKeyPair() : nil)
+        if clearance == .firmware { try await identify(harness) }
         defer { harness.collector.cancel() }
         await harness.session.setGuidanceFeed(feed)
         try await startProjection(&harness)
@@ -111,7 +170,34 @@ struct K1GSnapshotTransitionTests {
         await harness.session.close(farewell: false)
     }
 
-    enum Revocation: CaseIterable, Sendable { case maneuver, owner, clearProbe, supersededProbe }
+    enum Revocation: CaseIterable, Sendable {
+        case maneuver, owner, clearAllowed, supersededAllowed, permissionLost, foreignFirmware
+        #if DEBUG && os(iOS)
+            case clearProbe, supersededProbe
+        #endif
+
+        var usesFirmware: Bool {
+            switch self {
+            case .clearAllowed, .supersededAllowed, .permissionLost, .foreignFirmware: true
+            default: false
+            }
+        }
+
+        var clearAttempt: ClearAttempt {
+            switch self {
+            case .clearAllowed: .send
+            case .supersededAllowed: .supersede
+            case .permissionLost: .revokePermission
+            #if DEBUG && os(iOS)
+                case .clearProbe: .send
+                case .supersededProbe: .supersede
+            #endif
+            default: .none
+            }
+        }
+    }
+
+    enum ClearAttempt { case none, send, supersede, revokePermission }
 
     @Test("Revoking guidance blocked in transport does not stop projection", arguments: Revocation.allCases)
     func revokedGuidanceDoesNotSendActiveNav(_ revocation: Revocation) async throws {
@@ -126,15 +212,20 @@ struct K1GSnapshotTransitionTests {
         var next = snapshot
         next.lifetime = DashCodecGeneration()
         let replacement = next
-        feed.bind(owner: owner) { _ in
+        feed.bind(owner: owner, absence: { snapshot.lifetime.isValid ? nil : absence }) { _ in
             if snapshot.lifetime.isValid { return snapshot }
             return absence.isValid ? nil : replacement
         }
-        if revocation == .clearProbe || revocation == .supersededProbe {
-            feed.enableClearProbe(owner: owner) { snapshot.lifetime.isValid ? nil : absence }
-        }
-        var harness = try await makeReadySession(guidanceFeed: feed)
+        #if DEBUG && os(iOS)
+            if revocation == .clearProbe || revocation == .supersededProbe { feed.enableClearProbe(owner: owner) }
+        #endif
+        var harness = try await makeReadySession(
+            guidanceFeed: feed, clearPolicy: .init(verified: [Self.firmware]),
+            identityPeer: revocation.usesFirmware ? try TestRSAKeyPair() : nil)
         defer { harness.collector.cancel() }
+        if revocation.usesFirmware {
+            try await identify(harness, host: revocation == .foreignFirmware ? "10.44.0.10" : "10.44.0.9")
+        }
         let startup = await harness.transport.sentPackets().map(\.data).filter(isGuidancePacket)
         #expect(startup.count == 2)
         let startupCard = K1GRouteCard(
@@ -167,24 +258,35 @@ struct K1GSnapshotTransitionTests {
         let countAfterRevocation = await harness.transport.sentPackets().count
         #expect(countAfterRevocation == harness.sentCount)
         harness.sentCount = countAfterRevocation
-        if revocation == .clearProbe {
-            try await permitCommand(.guidanceClearProbe, transport: harness.transport, sentCount: &harness.sentCount)
-        } else if revocation == .supersededProbe {
-            try await waitForPendingCommand(
-                .guidanceClearProbe, transport: harness.transport, sentCount: &harness.sentCount)
-            absence.invalidate()
+        let clear = try K1GCodec.encode(.emptyGuidanceTitle)
+        if revocation.clearAttempt != .none {
+            await harness.transport.waitForPendingSendCount(1)
+            let pending = await harness.transport.pendingPackets().map(normalizedControlPacket)
+            try #require(pending == [clear])
+            switch revocation.clearAttempt {
+            case .send:
+                if revocation == .clearAllowed { await dropVersion(harness, host: "10.44.0.10") }
+            case .supersede:
+                absence.invalidate()
+            case .revokePermission:
+                await dropVersion(harness, host: "10.44.0.9")
+            case .none:
+                break
+            }
             await harness.transport.permitNextSend()
-            #expect(await harness.transport.sentPackets().count == harness.sentCount)
+            // The heartbeat queues whether the clear was sent or skipped.
+            await harness.transport.waitForPendingSendCount(1)
+            let countAfterClear = await harness.transport.sentPackets().count
+            #expect(countAfterClear - harness.sentCount == (revocation.clearAttempt == .send ? 1 : 0))
+            harness.sentCount = countAfterClear
         }
         try await permitCommand(.heartbeat(), transport: harness.transport, sentCount: &harness.sentCount)
-        if revocation != .supersededProbe { try await permitProjectionCardCycle(&harness) }
+        if revocation.clearAttempt != .supersede { try await permitProjectionCardCycle(&harness) }
         let sent = await harness.transport.sentPackets().dropFirst(baseline)
         let guidance = sent.filter { isGuidancePacket($0.data) }.map { normalizedControlPacket($0.data) }
         let expected = try K1GCodec.encode(.routeCard(card))
-        let probe = try K1GCodec.encode(.guidanceClearProbe)
-        #expect(sent.filter { normalizedControlPacket($0.data) == probe }.count == (revocation == .clearProbe ? 1 : 0))
-        #expect(guidance.filter { $0 != probe } == [expected])
-        let expectedCount = revocation == .supersededProbe ? 6 : (revocation == .clearProbe ? 12 : 11)
+        #expect(guidance == (revocation.clearAttempt == .send ? [expected, clear] : [expected]))
+        let expectedCount = revocation.clearAttempt == .supersede ? 6 : (revocation.clearAttempt == .send ? 12 : 11)
         #expect(sent.count == expectedCount)
         await harness.session.close(farewell: false)
     }
@@ -208,6 +310,44 @@ struct K1GSnapshotTransitionTests {
         feed.reset()
         #expect(!current.lifetime.isValid)
         #expect(snapshot.lifetime.isValid)
+    }
+
+    private func identify(_ harness: ReadySessionHarness, host: String = "10.44.0.9") async throws {
+        let key = try #require(harness.identityKey)
+        let rule = Self.firmware
+        for (subtype, value) in [(rule.modelSubtype, rule.model), (rule.versionSubtype, rule.version)] {
+            let cipher = try identityCiphertext(value, key: key)
+            await harness.transport.deliver(incomingPacket([(0x0F, subtype, cipher)]), host: host)
+            await harness.events.wait(for: .identity(sub: subtype, plaintext: value))
+        }
+    }
+
+    private func dropVersion(_ harness: ReadySessionHarness, host: String) async {
+        let subtype = Self.firmware.versionSubtype
+        await harness.transport.deliver(incomingPacket([(0x0F, subtype, Data([0]))]), host: host)
+        await harness.events.wait(for: .identity(sub: subtype, plaintext: nil))
+    }
+
+    private func identityCiphertext(_ value: Data, key: Data) throws -> Data {
+        // A fixed IV is used only in this isolated accessory fixture.
+        let iv = Data(count: kCCBlockSizeAES128)
+        let capacity = value.count + kCCBlockSizeAES128
+        var ciphertext = Data(count: capacity)
+        var written = 0
+        let status = ciphertext.withUnsafeMutableBytes { output in
+            key.withUnsafeBytes { keyBytes in
+                iv.withUnsafeBytes { ivBytes in
+                    value.withUnsafeBytes { input in
+                        CCCrypt(
+                            CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
+                            keyBytes.baseAddress, key.count, ivBytes.baseAddress, input.baseAddress, value.count,
+                            output.baseAddress, capacity, &written)
+                    }
+                }
+            }
+        }
+        try #require(status == kCCSuccess)
+        return iv + ciphertext.prefix(written)
     }
 
     private func permitProjectionCardCycle(_ harness: inout ReadySessionHarness) async throws {
