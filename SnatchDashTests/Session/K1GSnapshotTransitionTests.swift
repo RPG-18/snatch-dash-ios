@@ -159,14 +159,19 @@ struct K1GSnapshotTransitionTests {
         var harness = try await makeReadySession(
             clearPolicy: .init(verified: [Self.firmware]),
             identityPeer: clearance == .firmware ? try TestRSAKeyPair() : nil)
-        if clearance == .firmware { try await identify(harness) }
         defer { harness.collector.cancel() }
-        await harness.session.setGuidanceFeed(feed)
-        try await startProjection(&harness)
-        try await permitProjectionCardCycle(&harness)
+        do {
+            if clearance == .firmware { try await identify(harness) }
+            await harness.session.setGuidanceFeed(feed)
+            try await startProjection(&harness)
+            try await permitProjectionCardCycle(&harness)
 
-        let packets = await harness.transport.sentPackets()
-        #expect(!packets.contains { isGuidancePacket($0.data) })
+            let packets = await harness.transport.sentPackets()
+            #expect(!packets.contains { isGuidancePacket($0.data) })
+        } catch {
+            await harness.session.close(farewell: false)
+            throw error
+        }
         await harness.session.close(farewell: false)
     }
 
@@ -223,71 +228,76 @@ struct K1GSnapshotTransitionTests {
             guidanceFeed: feed, clearPolicy: .init(verified: [Self.firmware]),
             identityPeer: revocation.usesFirmware ? try TestRSAKeyPair() : nil)
         defer { harness.collector.cancel() }
-        if revocation.usesFirmware {
-            try await identify(harness, host: revocation == .foreignFirmware ? "10.44.0.10" : "10.44.0.9")
-        }
-        let startup = await harness.transport.sentPackets().map(\.data).filter(isGuidancePacket)
-        #expect(startup.count == 2)
-        let startupCard = K1GRouteCard(
-            title: "Harbor", projectionOn: false, maneuver: 0x15, primaryUnit: 0x30,
-            totalDistance: 15, totalUnit: 0x10, etaHHMM: "1845")
-        #expect(startup.first.map(normalizedControlPacket) == (try K1GCodec.encode(.routeCard(startupCard))))
+        do {
+            if revocation.usesFirmware {
+                try await identify(harness, host: revocation == .foreignFirmware ? "10.44.0.10" : "10.44.0.9")
+            }
+            let startup = await harness.transport.sentPackets().map(\.data).filter(isGuidancePacket)
+            #expect(startup.count == 2)
+            let startupCard = K1GRouteCard(
+                title: "Harbor", projectionOn: false, maneuver: 0x15, primaryUnit: 0x30,
+                totalDistance: 15, totalUnit: 0x10, etaHHMM: "1845")
+            #expect(startup.first.map(normalizedControlPacket) == (try K1GCodec.encode(.routeCard(startupCard))))
 
-        try await startProjection(&harness)
-        let baseline = await harness.transport.sentPackets().count
-        for _ in 0..<4 {
-            await harness.clock.waitForSleeper(requested: .milliseconds(250))
-            harness.clock.advance(by: .milliseconds(250))
-            try await permitCommand(.projectionFrame, transport: harness.transport, sentCount: &harness.sentCount)
-        }
-        var card = startupCard
-        card.projectionOn = true
-        try await permitCommand(.routeCard(card), transport: harness.transport, sentCount: &harness.sentCount)
-        let activeNav = K1GCommand.activeNav(
-            K1GActiveNav(
-                maneuver: 0x15, primaryDistance: 42, primaryUnit: 0x30, totalDistance: 15, totalUnit: 0x10,
-                projectionOn: true))
-        try await waitForPendingCommand(activeNav, transport: harness.transport, sentCount: &harness.sentCount)
-        if revocation == .owner {
-            feed.clear(owner: owner)
-            #expect(snapshot.lifetime.isValid)
-        } else {
-            snapshot.lifetime.invalidate()
-        }
-        await harness.transport.permitNextSend()
-        let countAfterRevocation = await harness.transport.sentPackets().count
-        #expect(countAfterRevocation == harness.sentCount)
-        harness.sentCount = countAfterRevocation
-        let clear = try K1GCodec.encode(.emptyGuidanceTitle)
-        if revocation.clearAttempt != .none {
-            await harness.transport.waitForPendingSendCount(1)
-            let pending = await harness.transport.pendingPackets().map(normalizedControlPacket)
-            try #require(pending == [clear])
-            switch revocation.clearAttempt {
-            case .send:
-                if revocation == .clearAllowed { await dropVersion(harness, host: "10.44.0.10") }
-            case .supersede:
-                absence.invalidate()
-            case .revokePermission:
-                await dropVersion(harness, host: "10.44.0.9")
-            case .none:
-                break
+            try await startProjection(&harness)
+            let baseline = await harness.transport.sentPackets().count
+            for _ in 0..<4 {
+                await harness.clock.waitForSleeper(requested: .milliseconds(250))
+                harness.clock.advance(by: .milliseconds(250))
+                try await permitCommand(.projectionFrame, transport: harness.transport, sentCount: &harness.sentCount)
+            }
+            var card = startupCard
+            card.projectionOn = true
+            try await permitCommand(.routeCard(card), transport: harness.transport, sentCount: &harness.sentCount)
+            let activeNav = K1GCommand.activeNav(
+                K1GActiveNav(
+                    maneuver: 0x15, primaryDistance: 42, primaryUnit: 0x30, totalDistance: 15, totalUnit: 0x10,
+                    projectionOn: true))
+            try await waitForPendingCommand(activeNav, transport: harness.transport, sentCount: &harness.sentCount)
+            if revocation == .owner {
+                feed.clear(owner: owner)
+                #expect(snapshot.lifetime.isValid)
+            } else {
+                snapshot.lifetime.invalidate()
             }
             await harness.transport.permitNextSend()
-            // The heartbeat queues whether the clear was sent or skipped.
-            await harness.transport.waitForPendingSendCount(1)
-            let countAfterClear = await harness.transport.sentPackets().count
-            #expect(countAfterClear - harness.sentCount == (revocation.clearAttempt == .send ? 1 : 0))
-            harness.sentCount = countAfterClear
+            let countAfterRevocation = await harness.transport.sentPackets().count
+            #expect(countAfterRevocation == harness.sentCount)
+            harness.sentCount = countAfterRevocation
+            let clear = try K1GCodec.encode(.emptyGuidanceTitle)
+            if revocation.clearAttempt != .none {
+                await harness.transport.waitForPendingSendCount(1)
+                let pending = await harness.transport.pendingPackets().map(normalizedControlPacket)
+                try #require(pending == [clear])
+                switch revocation.clearAttempt {
+                case .send:
+                    if revocation == .clearAllowed { try await dropVersion(harness, host: "10.44.0.10") }
+                case .supersede:
+                    absence.invalidate()
+                case .revokePermission:
+                    try await dropVersion(harness, host: "10.44.0.9")
+                case .none:
+                    break
+                }
+                await harness.transport.permitNextSend()
+                // The heartbeat queues whether the clear was sent or skipped.
+                await harness.transport.waitForPendingSendCount(1)
+                let countAfterClear = await harness.transport.sentPackets().count
+                #expect(countAfterClear - harness.sentCount == (revocation.clearAttempt == .send ? 1 : 0))
+                harness.sentCount = countAfterClear
+            }
+            try await permitCommand(.heartbeat(), transport: harness.transport, sentCount: &harness.sentCount)
+            if revocation.clearAttempt != .supersede { try await permitProjectionCardCycle(&harness) }
+            let sent = await harness.transport.sentPackets().dropFirst(baseline)
+            let guidance = sent.filter { isGuidancePacket($0.data) }.map { normalizedControlPacket($0.data) }
+            let expected = try K1GCodec.encode(.routeCard(card))
+            #expect(guidance == (revocation.clearAttempt == .send ? [expected, clear] : [expected]))
+            let expectedCount = revocation.clearAttempt == .supersede ? 6 : (revocation.clearAttempt == .send ? 12 : 11)
+            #expect(sent.count == expectedCount)
+        } catch {
+            await harness.session.close(farewell: false)
+            throw error
         }
-        try await permitCommand(.heartbeat(), transport: harness.transport, sentCount: &harness.sentCount)
-        if revocation.clearAttempt != .supersede { try await permitProjectionCardCycle(&harness) }
-        let sent = await harness.transport.sentPackets().dropFirst(baseline)
-        let guidance = sent.filter { isGuidancePacket($0.data) }.map { normalizedControlPacket($0.data) }
-        let expected = try K1GCodec.encode(.routeCard(card))
-        #expect(guidance == (revocation.clearAttempt == .send ? [expected, clear] : [expected]))
-        let expectedCount = revocation.clearAttempt == .supersede ? 6 : (revocation.clearAttempt == .send ? 12 : 11)
-        #expect(sent.count == expectedCount)
         await harness.session.close(farewell: false)
     }
 
@@ -312,20 +322,59 @@ struct K1GSnapshotTransitionTests {
         #expect(snapshot.lifetime.isValid)
     }
 
+    @Test func identityWaitOnlyReturnsFreshIdentityAndDoesNotFilterItsPayload() async throws {
+        let events = SessionEventLog()
+        let subtype = Self.firmware.versionSubtype
+        let validEvent = K1GSessionEvent.identity(sub: subtype, plaintext: nil)
+        let wrongEvent = K1GSessionEvent.identity(sub: subtype, plaintext: Data([0]))
+        await events.append(validEvent)
+        await #expect(throws: SessionEventLog.IdentityWaitError.timeout) {
+            try await events.nextIdentity(timeout: .milliseconds(50)) {
+                await events.append(.button(1))
+            }
+        }
+
+        let wrong = try await events.nextIdentity { await events.append(wrongEvent) }
+        #expect(wrong == wrongEvent)
+        let fresh = try await events.nextIdentity { await events.append(validEvent) }
+        #expect(fresh == validEvent)
+    }
+
+    @Test func identityWaitCancellationReleasesTheObserver() async throws {
+        let events = SessionEventLog()
+        let (registrations, registered) = AsyncStream<Void>.makeStream()
+        let waiting = Task {
+            defer { registered.finish() }
+            return try await events.nextIdentity { registered.yield(()) }
+        }
+        var iterator = registrations.makeAsyncIterator()
+        _ = try #require(await iterator.next())
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+
+        let event = K1GSessionEvent.identity(sub: Self.firmware.versionSubtype, plaintext: nil)
+        let fresh = try await events.nextIdentity { await events.append(event) }
+        #expect(fresh == event)
+    }
+
     private func identify(_ harness: ReadySessionHarness, host: String = "10.44.0.9") async throws {
         let key = try #require(harness.identityKey)
         let rule = Self.firmware
+        let transport = harness.transport
         for (subtype, value) in [(rule.modelSubtype, rule.model), (rule.versionSubtype, rule.version)] {
             let cipher = try identityCiphertext(value, key: key)
-            await harness.transport.deliver(incomingPacket([(0x0F, subtype, cipher)]), host: host)
-            await harness.events.wait(for: .identity(sub: subtype, plaintext: value))
+            let packet = incomingPacket([(0x0F, subtype, cipher)])
+            let event = try await harness.events.nextIdentity { await transport.deliver(packet, host: host) }
+            try #require(event == .identity(sub: subtype, plaintext: value))
         }
     }
 
-    private func dropVersion(_ harness: ReadySessionHarness, host: String) async {
+    private func dropVersion(_ harness: ReadySessionHarness, host: String) async throws {
         let subtype = Self.firmware.versionSubtype
-        await harness.transport.deliver(incomingPacket([(0x0F, subtype, Data([0]))]), host: host)
-        await harness.events.wait(for: .identity(sub: subtype, plaintext: nil))
+        let packet = incomingPacket([(0x0F, subtype, Data([0]))])
+        let transport = harness.transport
+        let event = try await harness.events.nextIdentity { await transport.deliver(packet, host: host) }
+        try #require(event == .identity(sub: subtype, plaintext: nil))
     }
 
     private func identityCiphertext(_ value: Data, key: Data) throws -> Data {

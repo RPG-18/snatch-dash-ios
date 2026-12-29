@@ -36,10 +36,13 @@ import ThorMapKit
         speech.handleInterruption(.began, options: [], wasSuspended: false)
         speech.setForeground(false)
         speech.setForeground(true)
+        playback.allowsActivation = false
         speech.receive(.announce(cue))
+        #expect(playback.attempts == 1)
         #expect(playback.events == [.stopped])
         if cancelled { speech.receive(.clear) }
         let options: AVAudioSession.InterruptionOptions = shouldResume ? .shouldResume : []
+        playback.allowsActivation = true
         speech.handleInterruption(.ended, options: options, wasSuspended: false)
         speech.handleInterruption(.ended, options: options, wasSuspended: false)
         if cancelled {
@@ -47,6 +50,58 @@ import ThorMapKit
         } else {
             #expect(playback.events == (shouldResume ? [.stopped, .played(.arrived)] : [.stopped]))
         }
+    }
+
+    @Test func freshCueCanReactivateAfterForegroundWithoutSystemEnd() {
+        let stale = RideVoiceCue(context: .arrival(UUID()), content: .arrived)
+        let fresh = RideVoiceCue(context: .arrival(UUID()), content: .arrived)
+        let playback = SpeechProbe()
+        var current = stale
+        let speech = RideSpeechSession(playback: playback, isCurrent: { $0 == current })
+        speech.setForeground(true)
+        speech.handleInterruption(.began, options: [], wasSuspended: false)
+        speech.receive(.announce(stale))
+        speech.setForeground(true)
+        speech.setForeground(false)
+        speech.receive(.announce(stale))
+        speech.setForeground(true)
+        speech.handleInterruption(.began, options: [], wasSuspended: true)
+        current = fresh
+        speech.receive(.announce(stale))
+        #expect(playback.attempts == 0)
+        #expect(playback.events == [.stopped])
+
+        speech.receive(.announce(fresh))
+        speech.handleInterruption(.ended, options: .shouldResume, wasSuspended: false)
+        #expect(playback.attempts == 1)
+        #expect(playback.events == [.stopped, .played(fresh.content)])
+    }
+
+    @Test func anotherFreshCueCanReactivateAfterFailedActivation() async throws {
+        let version = try await ThorMapEngine().makeRoute([
+            .init(latitude: 0, longitude: 0), .init(latitude: 0, longitude: 1),
+        ]).version
+        let context = RideVoiceCue.Context.maneuver(version, 0)
+        let first = RideVoiceCue(context: context, content: .turn(.advance300, .left, roundaboutExit: nil))
+        let next = RideVoiceCue(context: context, content: .turn(.now, .left, roundaboutExit: nil))
+        let playback = SpeechProbe()
+        var current = first
+        let speech = RideSpeechSession(playback: playback, isCurrent: { $0 == current })
+        speech.setForeground(true)
+        speech.handleInterruption(.began, options: [], wasSuspended: false)
+        speech.setForeground(false)
+        speech.setForeground(true)
+        playback.allowsActivation = false
+        speech.receive(.announce(first))
+        #expect(playback.events == [.stopped])
+        #expect(playback.attempts == 1)
+
+        playback.allowsActivation = true
+        current = next
+        speech.receive(.announce(next))
+        speech.handleInterruption(.ended, options: .shouldResume, wasSuspended: false)
+        #expect(playback.attempts == 2)
+        #expect(playback.events == [.stopped, .played(next.content)])
     }
 
     @Test func foregroundRecoversFromSuspensionWithoutSystemEnd() {
@@ -109,7 +164,14 @@ import ThorMapKit
 private final class SpeechProbe: RideSpeechPlayback {
     enum Event: Equatable { case played(RideVoiceCue.Content), stopped }
     private(set) var events: [Event] = []
+    private(set) var attempts = 0
+    var allowsActivation = true
 
-    func play(_ content: RideVoiceCue.Content) { events.append(.played(content)) }
+    func play(_ content: RideVoiceCue.Content) -> Bool {
+        attempts += 1
+        guard allowsActivation else { return false }
+        events.append(.played(content))
+        return true
+    }
     func stop() { events.append(.stopped) }
 }

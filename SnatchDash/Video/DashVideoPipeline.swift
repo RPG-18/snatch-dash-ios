@@ -444,6 +444,7 @@ actor DashVideoPipeline {
         guard run?.id == id, schedulerRevision == revision, state == .running else { return }
         if run?.source.schedule == nil {
             // A source without render lead can produce immediately on resume.
+            if let current = run { accountMissedTicks(in: current, through: timing.now()) }
             run?.pendingTick = nil
         } else if run?.lastPresentationTime != nil {
             run?.pendingTick?.missed = true
@@ -510,7 +511,8 @@ actor DashVideoPipeline {
                     current.acceptance?.request(profile, pts: presentationTime, now: now)
                 #endif
                 // The selected tick belongs to beginTick/finishTick even if submission is still in flight.
-                current.pendingTick = TickPlan(deadline: now + profile.interval, profile: profile)
+                let base = schedule == nil ? now : tick.deadline
+                current.pendingTick = TickPlan(deadline: base + profile.interval, profile: profile)
                 run = current
                 let reserved: Bool
                 do {

@@ -4,7 +4,7 @@ import os
 
 @MainActor
 protocol RideSpeechPlayback: AnyObject {
-    func play(_ content: RideVoiceCue.Content)
+    @discardableResult func play(_ content: RideVoiceCue.Content) -> Bool
     func stop()
 }
 
@@ -20,15 +20,26 @@ final class RideSpeechPlayer {
         self.isCurrent = isCurrent
     }
 
-    func receive(_ event: RideVoiceEvent) {
+    @discardableResult
+    func receive(_ event: RideVoiceEvent, tryReactivation: Bool = false) -> Bool {
         switch event {
         case .clear:
             pending = nil
             playback.stop()
         case .announce(let cue):
-            guard isCurrent(cue) else { return }
-            if interrupted { pending = cue } else { playback.play(cue.content) }
+            guard isCurrent(cue) else { return false }
+            if interrupted {
+                pending = cue
+                if tryReactivation, playback.play(cue.content) {
+                    interrupted = false
+                    pending = nil
+                    return true
+                }
+            } else {
+                playback.play(cue.content)
+            }
         }
+        return false
     }
 
     func beginInterruption() {
@@ -55,6 +66,7 @@ final class RideSpeechSession {
     private var observer: (any NSObjectProtocol)?
     private var foreground = false
     private var ordinaryInterruption = false
+    private var canReactivate = false
 
     init(playback: (any RideSpeechPlayback)?, isCurrent: @escaping @MainActor (RideVoiceCue) -> Bool) {
         player = RideSpeechPlayer(playback: playback ?? SystemRideSpeech(), isCurrent: isCurrent)
@@ -83,6 +95,7 @@ final class RideSpeechSession {
         guard active else { return }
         if ordinaryInterruption {
             player.discardPending()
+            canReactivate = true
         } else {
             player.endInterruption(shouldResume: false)
         }
@@ -97,16 +110,23 @@ final class RideSpeechSession {
                 if !foreground { player.beginInterruption() }
             } else {
                 ordinaryInterruption = true
+                canReactivate = false
                 player.beginInterruption()
             }
         case .ended:
             ordinaryInterruption = false
+            canReactivate = false
             player.endInterruption(shouldResume: options.contains(.shouldResume))
         @unknown default: break
         }
     }
 
-    func receive(_ event: RideVoiceEvent) { player.receive(event) }
+    func receive(_ event: RideVoiceEvent) {
+        if player.receive(event, tryReactivation: foreground && ordinaryInterruption && canReactivate) {
+            ordinaryInterruption = false
+            canReactivate = false
+        }
+    }
 }
 
 @MainActor
@@ -122,7 +142,7 @@ private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynt
         synthesizer.delegate = self
     }
 
-    func play(_ content: RideVoiceCue.Content) {
+    func play(_ content: RideVoiceCue.Content) -> Bool {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
@@ -131,7 +151,7 @@ private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynt
             active = true
         } catch {
             Self.log.error("Could not activate navigation speech")
-            return
+            return false
         }
         if utterance != nil { synthesizer.stopSpeaking(at: .immediate) }
         let language = Locale.preferredLanguages.first ?? "en"
@@ -140,6 +160,7 @@ private final class SystemRideSpeech: NSObject, RideSpeechPlayback, AVSpeechSynt
         announcement.voice = AVSpeechSynthesisVoice(language: russian ? "ru-RU" : "en-US")
         utterance = ObjectIdentifier(announcement)
         synthesizer.speak(announcement)
+        return true
     }
 
     func stop() {

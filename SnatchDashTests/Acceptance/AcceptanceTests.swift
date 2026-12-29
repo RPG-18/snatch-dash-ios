@@ -392,6 +392,64 @@
             }
         }
 
+        @Test func lateMissedTicksReduceSilenceInRideAndLockWindow() async throws {
+            let clock = OSAllocatedUnfairLock(initialState: Int64(0))
+            try await withRun(nowMs: { clock.withLock { $0 } }) { journal, recorder in
+                let scope = recorder.begin(.lockLive)
+                let session = UUID(), stream = UUID()
+                recorder.record(.rideRequested, details: .init(flags: ["map": true]), scope: scope)
+                recorder.video(.started, session: session, stream: stream)
+                recorder.record(.locking)
+                recorder.record(.background)
+                clock.withLock { $0 = 1000 }
+                recorder.mapDiagnostics(for: scope).record(.skipped(.noBuffer, count: 1), profile: .moving)
+                recorder.video(
+                    .missedTicks(first: .milliseconds(250), profile: .moving, count: 3, observed: .milliseconds(1000)),
+                    session: session, stream: stream)
+                clock.withLock { $0 = 1250 }
+                recorder.record(.foreground)
+                recorder.video(.backgroundSample(.frameTick), session: session, stream: stream)
+                recorder.record(.rideStopped, scope: scope)
+                recorder.video(.ended(failed: false), session: session, stream: stream)
+                recorder.finishRideMap(scope: scope)
+
+                let snapshot = try await journal.snapshot(runID: recorder.runID)
+                let rows = snapshot.events.filter { $0.event == AcceptanceFact.mapDiagnostics.rawValue }
+                try #require(rows.count == 2)
+                #expect(rows.filter { $0.details.flags["lockWindow"] == true }.count == 1)
+                for row in rows {
+                    let counts = row.details.counts
+                    #expect(counts["durationMs"] == 1250)
+                    #expect(counts["skipped"] == 4 && counts["movingSkipped"] == 4)
+                    #expect(counts["skip_noBuffer"] == 1 && counts["skip_missedWake"] == 3)
+                    #expect(counts["skippedMaxSilenceMs"] == 250)
+                }
+            }
+        }
+
+        @Test func skipSilenceMergesRegularPointsWithMissedRunsAndKeepsCoincidentEvents() {
+            var metrics = AcceptanceMapMetrics(start: 0)
+            let empty = metrics.details(at: 1000, complete: true).counts
+            #expect(empty["skipped"] == 0 && empty["skippedMaxSilenceMs"] == 1000)
+            metrics.record(.skipped, at: 250)
+            metrics.record(.skipped, at: 750)
+            metrics.recordMissedTicks(first: 0, count: 3, step: 500, profile: .idle)
+            let interleaved = metrics.details(at: 1000, complete: true).counts
+            #expect(interleaved["skipped"] == 5 && interleaved["skippedMaxSilenceMs"] == 250)
+
+            metrics.record(.skipped, at: 1000)
+            let coincident = metrics.details(at: 1000, complete: true).counts
+            #expect(coincident["skipped"] == 6 && coincident["skippedMaxSilenceMs"] == 250)
+        }
+
+        @Test func missedRunDeliveryOrderDoesNotChangeSkipSilence() {
+            var metrics = AcceptanceMapMetrics(start: 0)
+            metrics.recordMissedTicks(first: 750, count: 2, step: 250, profile: .moving)
+            metrics.recordMissedTicks(first: 250, count: 2, step: 250, profile: .moving)
+            let counts = metrics.details(at: 1250, complete: true).counts
+            #expect(counts["skipped"] == 4 && counts["skippedMaxSilenceMs"] == 250)
+        }
+
         @Test(arguments: [false, true])
         func lateMissedTicksAreClippedToEachClosedLockWindowWithoutInventingFrames(_ fractional: Bool) async throws {
             let clock = OSAllocatedUnfairLock(initialState: Int64(0))

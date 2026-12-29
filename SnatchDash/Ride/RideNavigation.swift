@@ -368,6 +368,7 @@ actor RideNavigation {
 
     private func updatePosition(_ position: Position) {
         let assessment = track(position)
+        _ = expireProgress(at: timing.now())
         let withdrewVoice = published.withLock { state in
             let previous = state.currentVoice
             state.position = position

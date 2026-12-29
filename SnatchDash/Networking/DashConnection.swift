@@ -162,6 +162,24 @@ actor DashConnection {
         let owner = sessionID
         videoSource = source
         deferredVideoStart = false
+        #if DEBUG && os(iOS)
+            if let live = acceptanceLive, live.renderer.source.id != source.id {
+                acceptanceLive = nil
+                acceptanceCommand = UUID()
+                retireAcceptanceVideo()
+            }
+            if let retiring = acceptanceVideoClosing {
+                await retiring.value
+                if acceptanceVideoClosing == retiring { acceptanceVideoClosing = nil }
+                guard desired, generation == token, sessionID == owner, sessionFailure == nil,
+                    snapshot.phase == .ready, videoSource?.id == source.id
+                else { throw CancellationError() }
+                if Task.isCancelled {
+                    videoSource = nil
+                    throw CancellationError()
+                }
+            }
+        #endif
         let pipeline: DashVideoPipeline
         if let existing = videoPipeline {
             pipeline = existing
@@ -248,10 +266,11 @@ actor DashConnection {
         let retiring = closing
         #if DEBUG && os(iOS)
             acceptanceCommand = UUID()
+            let hadDiagnosticOwner = acceptanceLive != nil
             acceptanceLive = nil
             acceptance?.record(.stopRequested, session: session == nil ? nil : sessionID)
             retireFixture()
-            if acceptance != nil || acceptanceVideoClosing != nil {
+            if hadDiagnosticOwner || acceptance != nil || acceptanceVideoClosing != nil {
                 retireAcceptanceVideo()
                 await fixtureClosing?.value
                 await acceptanceVideoClosing?.value
@@ -264,7 +283,11 @@ actor DashConnection {
     }
 
     func stopRideProjection(sourceID: UUID) async {
-        if videoSource?.id == sourceID {
+        var ownerID = videoSource?.id
+        #if DEBUG && os(iOS)
+            if ownerID == nil { ownerID = acceptanceLive?.renderer.source.id }
+        #endif
+        if ownerID == sourceID {
             await stopProjection()
         } else {
             // The request may already have retired this pipeline. Join it without stopping a new source.

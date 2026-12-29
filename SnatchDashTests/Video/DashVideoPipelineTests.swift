@@ -165,6 +165,65 @@ struct DashVideoPipelineTests {
         await pipeline.stop()
     }
 
+    enum ScheduledWake: CaseIterable, Sendable { case jitter, startsIdle, overdue }
+
+    @Test(arguments: ScheduledWake.allCases)
+    func scheduledLateWakePreservesCadenceUntilAFullIntervalIsMissed(_ wake: ScheduledWake) async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder()
+        let sink = PipelineTestDestination()
+        let speed = OSAllocatedUnfairLock(initialState: wake == .startsIdle ? 0.0 : 1.0)
+        let requests = AsyncStream<(Duration, DashVideoProfile)>.makeStream()
+        let skipped = OSAllocatedUnfairLock(initialState: [Int]())
+        let schedule = DashFrameSchedule(
+            start: {},
+            prepare: { _, deadline, profile in requests.continuation.yield((deadline, profile)) },
+            beginTick: { _, _ in }, finishTick: {}, stop: {},
+            skipTicks: { _, count in skipped.withLock { $0.append(count) } })
+        let source = DashFrameSource(speed: { speed.withLock { $0 } }, schedule: schedule) { _, _ in true }
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        var preparing = requests.stream.makeAsyncIterator()
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        try await pipeline.start(source: source)
+
+        let initialDeadline: Duration = .milliseconds(wake == .startsIdle ? 500 : 250)
+        let initial = try #require(await preparing.next())
+        try #require(initial.0 == initialDeadline)
+        #expect(initial.1 == (wake == .startsIdle ? .idle : .moving))
+        try #require(await sleeps.next() == initialDeadline)
+        speed.withLock { $0 = 1 }
+        switch wake {
+        case .jitter: clock.advance(.milliseconds(350))
+        case .startsIdle: clock.advance(.milliseconds(510))
+        case .overdue: clock.advance(.milliseconds(500))
+        }
+        if wake == .overdue {
+            let next = try #require(await preparing.next())
+            try #require(next.0 == .milliseconds(750))
+            try #require(await sleeps.next() == .milliseconds(250))
+            #expect(await encoder.attempts.isEmpty)
+            #expect(skipped.withLock { $0 } == [2])
+        } else {
+            let presentations = wake == .jitter ? [350, 600, 850] : [510]
+            let deadlines = wake == .jitter ? [500, 750, 1000] : [750]
+            for (index, (pts, deadline)) in zip(presentations, deadlines).enumerated() {
+                let frame = try #require(await submissions.next())
+                #expect(frame.presentationTime == .milliseconds(pts) && frame.accepted)
+                #expect(frame.profile == .moving)
+                if index == 0 { await encoder.acknowledge(frame.id) }
+                let next = try #require(await preparing.next())
+                try #require(next.0 == .milliseconds(deadline))
+                #expect(next.1 == .moving)
+                try #require(await sleeps.next() == .milliseconds(deadline - pts))
+                if index + 1 < presentations.count { clock.advance(.milliseconds(250)) }
+            }
+            #expect(skipped.withLock { $0 }.isEmpty)
+        }
+        await pipeline.stop()
+    }
+
     @Test(arguments: [false, true])
     func overdueMovingPlanCountsOriginalCadenceOnce(resume: Bool) async throws {
         let clock = ConnectionTestClock()
@@ -341,6 +400,65 @@ struct DashVideoPipelineTests {
         let resumed = try #require(await submissions.next())
         #expect(resumed.presentationTime == .milliseconds(1))
         #expect(resumed.epoch != first.epoch)
+        await pipeline.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func controlResumeReportsElapsedDeadlinesBeforeNewEpochFrame(blockSubmission: Bool) async throws {
+        let clock = ConnectionTestClock()
+        let encoder = PipelineTestEncoder(blockSubmission: blockSubmission)
+        let sink = PipelineTestDestination()
+        let pipeline = DashVideoPipeline(
+            destination: sink.destination, timing: clock.timing, encoderFactory: { encoder })
+        #if DEBUG && os(iOS)
+            let facts = OSAllocatedUnfairLock(initialState: [AcceptanceVideoFact]())
+            await pipeline.setAcceptanceDiagnostics(bind: { _ in }) { _, fact in facts.withLock { $0.append(fact) } }
+        #endif
+        var submissions = encoder.submissions.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        try await pipeline.start(source: source())
+        let first = try #require(await submissions.next())
+        #expect(first.presentationTime == .zero)
+        if !blockSubmission { try #require(await sleeps.next() == .milliseconds(500)) }
+
+        clock.jumpWithoutWaking(.seconds(1))
+        if blockSubmission {
+            let resume = Task { await pipeline.resume() }
+            await encoder.releaseSubmission()
+            await resume.value
+        } else {
+            await pipeline.resume()
+        }
+        let resumed = try #require(await submissions.next())
+        #expect(resumed.presentationTime == .seconds(1) && resumed.accepted)
+        #expect(resumed.epoch != first.epoch)
+        if !blockSubmission {
+            await encoder.acknowledge(first.id)
+            try #require(await sleeps.next() == .milliseconds(500))
+            await pipeline.resume()
+            try #require(await sleeps.next() == .milliseconds(1))
+            #expect(await encoder.attempts == [first, resumed])
+            clock.advance(.milliseconds(1))
+            let next = try #require(await submissions.next())
+            #expect(next.presentationTime == .milliseconds(1001) && next.accepted)
+            #expect(next.epoch != resumed.epoch)
+        }
+
+        #if DEBUG && os(iOS)
+            let log = facts.withLock { $0 }
+            let batches = log.indices.filter { if case .missedTicks = log[$0] { true } else { false } }
+            let frames = log.indices.filter {
+                if case .backgroundSample(.frameTick, _) = log[$0] { true } else { false }
+            }
+            try #require(batches.count == 1 && frames.count == (blockSubmission ? 2 : 3))
+            let batch = batches[0]
+            #expect(frames[0] < batch && batch < frames[1])
+            if case .missedTicks(let deadline, let profile, let count, let observed) = log[batch] {
+                #expect(deadline == .milliseconds(500))
+                #expect(profile == .idle && count == 2)
+                #expect(observed == .seconds(1))
+            }
+        #endif
         await pipeline.stop()
     }
 

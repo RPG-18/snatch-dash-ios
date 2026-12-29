@@ -277,6 +277,63 @@ import ThorMapKit
         #expect(abs(resumed.secondsRemaining - 12) < 0.1)
     }
 
+    @Test(arguments: [5, 6])
+    func freshFixExpiresOldProgressBeforeReplacingPosition(seconds: Int) async throws {
+        let clock = ConnectionTestClock()
+        let provider = RouteProbe()
+        let navigation = makeNavigation(clock, provider)
+        let origin = GeoPoint(latitude: 0, longitude: 0)
+        let goal = GeoPoint(latitude: 0, longitude: 0.01)
+        let route = try #require(
+            RideRoute(
+                geometry: [origin, goal],
+                sections: [
+                    .init(segment: 0, fraction: 0, endSegment: 0, turn: .straight, roadName: nil, roundaboutExit: nil),
+                    .init(segment: 0, fraction: 0.2, endSegment: 0, turn: .left, roadName: nil, roundaboutExit: nil),
+                ], traffic: [.free], providerMeters: 1112, secondsWithTraffic: 120))
+        await navigation.start()
+        var updates = await navigation.guidanceUpdates().makeAsyncIterator()
+        var calls = provider.calls.makeAsyncIterator()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        await navigation.receive(.measurement(measured(origin, time: .zero), reducedAccuracy: false))
+        await navigation.receive(.command(.setDestination(goal)))
+        let request = try #require(await calls.next())
+        try #require(await sleeps.next() == .seconds(30))
+        await provider.succeed(request.id, with: [route])
+        let requestID = try await choices(from: &updates).request
+        var voice = await navigation.voiceEvents().makeAsyncIterator()
+        await navigation.receive(.command(.select(request: requestID, index: 0)))
+        _ = try await following(from: &updates)
+        guard case .announce(let cue) = await voice.next() else {
+            await navigation.stop()
+            Issue.record("Expected an advance warning")
+            return
+        }
+        #expect(cue.content == .turn(.advance300, .left, roundaboutExit: nil))
+        let card = try #require(navigation.dashGuidance(at: .now)).lifetime
+        let scene = navigation.sceneGeneration()
+        try #require(await sleeps.next() == .seconds(5) + .nanoseconds(1))
+
+        clock.jumpWithoutWaking(.seconds(seconds))
+        let now = clock.timing.now()
+        await navigation.receive(.measurement(measured(origin, time: now), reducedAccuracy: false))
+        let expired = seconds > 5
+        let cardValid = card.isValid
+        let sceneValid = scene.isValid
+        let cueCurrent = navigation.isCurrent(cue)
+        let newCardValid = navigation.dashGuidance(at: .now)?.lifetime.isValid
+        let hasProgress = navigation.presentation(at: now).progress != nil
+        await navigation.stop()
+
+        #expect(cardValid == !expired)
+        #expect(sceneValid == !expired)
+        #expect(cueCurrent == !expired)
+        #expect(newCardValid == true && hasProgress)
+        var tail: [RideVoiceEvent] = []
+        while let event = await voice.next() { tail.append(event) }
+        #expect(tail == (expired ? [.clear, .clear] : [.clear]))
+    }
+
     private func followVehicle(at profile: DashVideoProfile?) async throws -> [ComparableProgress?] {
         let clock = ConnectionTestClock()
         let provider = RouteProbe()

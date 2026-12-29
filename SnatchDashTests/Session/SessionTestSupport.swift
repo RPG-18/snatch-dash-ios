@@ -312,15 +312,47 @@ actor SessionTestTransport: K1GTransport {
 }
 
 actor SessionEventLog {
+    enum IdentityWaitError: Error, Equatable { case timeout }
+
     private var events: [K1GSessionEvent] = []
     private var observers: [(K1GSessionEvent, CheckedContinuation<Void, Never>)] = []
+    private var identityObserver: AsyncStream<K1GSessionEvent>.Continuation?
 
     func append(_ event: K1GSessionEvent) {
         events.append(event)
+        if case .identity = event { identityObserver?.yield(event) }
         let ready = observers.filter { $0.0 == event }
         observers.removeAll { $0.0 == event }
         for (_, continuation) in ready {
             continuation.resume()
+        }
+    }
+
+    func nextIdentity(
+        timeout: Duration = .seconds(3), after deliver: @Sendable () async -> Void
+    ) async throws -> K1GSessionEvent {
+        try #require(identityObserver == nil)
+        let (stream, continuation) = AsyncStream<K1GSessionEvent>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        identityObserver = continuation
+        defer {
+            continuation.finish()
+            identityObserver = nil
+        }
+        await deliver()
+        return try await withThrowingTaskGroup(of: K1GSessionEvent.self) { group in
+            group.addTask {
+                var iterator = stream.makeAsyncIterator()
+                let event = await iterator.next()
+                try Task.checkCancellation()
+                guard let event else { throw CancellationError() }
+                return event
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw IdentityWaitError.timeout
+            }
+            defer { group.cancelAll() }
+            return try #require(try await group.next())
         }
     }
 

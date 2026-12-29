@@ -928,6 +928,179 @@ struct DashConnectionVideoTests {
             }
         }
 
+        @MainActor @Test(arguments: [false, true])
+        func finishedDiagnosticRideDoesNotAuditOrdinaryProjection(cancelled: Bool) async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let gate = PreparationGateEncoder()
+            try await withRide(encoderFactory: preparationThenOrdinary(gate)) { test in
+                let model = AcceptanceRunModel(connection: test.connection, ride: test.ride, journalRoot: directory)
+                await model.begin(model: "Test dash", firmware: "Test firmware", sim: .unknown, conditions: "")
+                let runID = try #require(model.activeRun)
+                model.startAttempt(.lockLive)
+                try await test.connect()
+                await test.returnToForeground()
+                var preparations = gate.preparations.makeAsyncIterator()
+                model.startRide(with: await test.connection.currentSnapshot())
+                _ = try #require(await preparations.next())
+                if cancelled { test.ride.stop() } else { await gate.rejectPreparation() }
+                try await test.waitForPhase(.idle)
+                await model.finish()
+                #expect(model.activeRun == nil && model.error == nil)
+                #expect(await test.connection.currentSnapshot().videoState == .stopped)
+
+                var frames = test.harness.frames.makeAsyncIterator()
+                try await test.connection.startProjection(source: source())
+                let first = try #require(await frames.next())
+                #expect(first.isKeyFrame)
+                #expect(await test.harness.projectionStarts == 1)
+                let saved = try await AcceptanceJournal(root: directory).snapshot(runID: runID)
+                #expect(saved.status == .finished && !saved.hasEvidenceLoss)
+                #expect(!saved.events.contains { $0.event == AcceptanceFact.encodedSample.rawValue })
+            }
+        }
+
+        @MainActor @Test(arguments: [false, true])
+        func stoppedDiagnosticPreparationDoesNotBindOrdinaryProjection(cancelled: Bool) async throws {
+            let gate = PreparationGateEncoder()
+            try await withDiagnosticProjection(encoderFactory: preparationThenOrdinary(gate)) { test, request in
+                let renderer = BindingProbe(source: source())
+                let connection = test.connection
+                var preparations = gate.preparations.makeAsyncIterator()
+                let start = Task {
+                    try await connection.startAcceptanceRideProjection(
+                        renderer, source: renderer.source, softwareEncoder: false, requestID: request)
+                }
+                _ = try #require(await preparations.next())
+                #expect(renderer.bindings.withLock { $0 } == 1)
+                if cancelled { start.cancel() } else { await gate.rejectPreparation() }
+                if cancelled {
+                    await #expect(throws: CancellationError.self) { try await start.value }
+                } else {
+                    await #expect(throws: DashVideoError.self) { try await start.value }
+                }
+                await connection.stopRideProjection(sourceID: renderer.source.id)
+                #expect(await connection.currentSnapshot().videoState == .stopped)
+                var frames = test.harness.frames.makeAsyncIterator()
+                try await connection.startProjection(source: source())
+                #expect(try #require(await frames.next()).isKeyFrame)
+                #expect(renderer.bindings.withLock { $0 } == 1)
+            }
+        }
+
+        @MainActor @Test(arguments: [false, true])
+        func failedSoftwareProjectionDoesNotOwnOrdinaryReplacement(lateStop: Bool) async throws {
+            let factories = OSAllocatedUnfairLock(initialState: 0)
+            try await withDiagnosticProjection(encoderFactory: {
+                factories.withLock { $0 += 1 }
+                return DashVideoEncoder()
+            }) { test, request in
+                let connection = test.connection
+                let renderer = BindingProbe(source: source())
+                await test.harness.rejectConfiguration(true)
+                let started = try await connection.startAcceptanceRideProjection(
+                    renderer, source: renderer.source, softwareEncoder: true, requestID: request)
+                #expect(started)
+                _ = try await test.snapshot {
+                    if case .failed = $0.videoState { return true }
+                    return false
+                }
+                #expect(renderer.bindings.withLock { $0 } == 1)
+                #expect(factories.withLock { $0 } == 0)
+                if !lateStop {
+                    await connection.setAcceptance(nil)
+                    await connection.stopRideProjection(sourceID: renderer.source.id)
+                    #expect(await connection.currentSnapshot().videoState == .stopped)
+                }
+
+                await test.harness.rejectConfiguration(false)
+                var frames = test.harness.frames.makeAsyncIterator()
+                var sleeps = test.clock.sleeps.makeAsyncIterator()
+                let replacement = source()
+                try await connection.startProjection(source: replacement)
+                let first = try #require(await frames.next())
+                #expect(first.isKeyFrame)
+                let stops = await test.harness.projectionStops
+                if lateStop { await connection.stopRideProjection(sourceID: renderer.source.id) }
+                #expect(await test.harness.projectionStops == stops)
+                #expect(await connection.requestsProjection(replacement.id))
+                #expect(await connection.currentSnapshot().phase == .ready)
+                try await test.waitForSleep(.milliseconds(500), from: &sleeps)
+                test.clock.advance(.milliseconds(500))
+                #expect(try #require(await frames.next()).presentationTime > first.presentationTime)
+                #expect(await test.harness.projectionStarts == 2)
+                #expect(renderer.bindings.withLock { $0 } == 1)
+                #expect(factories.withLock { $0 } == 1)
+            }
+        }
+
+        @MainActor @Test func cancellationWhileJoiningDiagnosticCloseWithdrawsReplacement() async throws {
+            try await withDiagnosticProjection(encoderFactory: { DashVideoEncoder() }) { test, request in
+                let connection = test.connection
+                let renderer = BindingProbe(source: source())
+                var held = test.harness.heldEnqueues.makeAsyncIterator()
+                var stops = test.harness.stops.makeAsyncIterator()
+                await test.harness.holdNextEnqueue()
+                let started = try await connection.startAcceptanceRideProjection(
+                    renderer, source: renderer.source, softwareEncoder: false, requestID: request)
+                #expect(started)
+                try #require(await held.next() == true)
+                let replacement = source()
+                let start = Task { try await connection.startProjection(source: replacement) }
+                let stopped = await stops.next()
+                #expect(stopped == true)
+                #expect(await connection.requestsProjection(replacement.id))
+                #expect(await test.harness.projectionStarts == 1)
+                start.cancel()
+                await test.harness.releaseEnqueue()
+                await #expect(throws: CancellationError.self) { try await start.value }
+                #expect(!(await connection.requestsProjection(replacement.id)))
+                #expect(await connection.currentSnapshot().videoState == .stopped)
+
+                var frames = test.harness.frames.makeAsyncIterator()
+                try await connection.startProjection(source: source())
+                #expect(try #require(await frames.next()).isKeyFrame)
+                #expect(await test.harness.projectionStarts == 2)
+                #expect(renderer.bindings.withLock { $0 } == 1)
+            }
+        }
+
+        private func preparationThenOrdinary(_ gate: PreparationGateEncoder) -> DashVideoEncoderFactory {
+            let first = OSAllocatedUnfairLock(initialState: true)
+            return {
+                if first.withLock({ value in
+                    defer { value = false }
+                    return value
+                }) {
+                    return gate
+                }
+                return DashVideoEncoder()
+            }
+        }
+
+        @MainActor private func withDiagnosticProjection(
+            encoderFactory: @escaping DashVideoEncoderFactory,
+            _ body: @MainActor (RideTestSession, UUID) async throws -> Void
+        ) async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let journal = AcceptanceJournal(root: directory)
+            let run = UUID(), request = UUID()
+            try await journal.start(.init(runID: run, event: AcceptanceJournal.startedEvent))
+            try await withRide(encoderFactory: encoderFactory) { test in
+                let recorder = AcceptanceRecorder(runID: run, journal: journal)
+                let connection = test.connection
+                await connection.setAcceptance(recorder)
+                await connection.connect(ssid: "video-test", password: "", requestID: request)
+                _ = try await test.snapshot { $0.phase == .ready }
+                try await body(test, request)
+                await connection.stopProjection()
+                await connection.setAcceptance(nil)
+                recorder.seal()
+                try await journal.finish(.init(runID: run, event: AcceptanceJournal.finishedEvent))
+            }
+        }
+
         private func checkRideJournal(_ saved: AcceptanceJournal.Snapshot, scope: AcceptanceRecorder.Scope) throws {
             #expect(saved.status == .finished)
             #expect(!saved.hasEvidenceLoss)
@@ -1280,9 +1453,22 @@ private final class ReconnectSpeechProbe: RideSpeechPlayback {
 
     init() { (utterances, continuation) = AsyncStream.makeStream() }
 
-    func play(_ content: RideVoiceCue.Content) { continuation.yield(content) }
+    func play(_ content: RideVoiceCue.Content) -> Bool {
+        continuation.yield(content)
+        return true
+    }
     func stop() {}
 }
+
+#if DEBUG && os(iOS)
+    private final class BindingProbe: AcceptanceLiveRendering {
+        let source: DashFrameSource
+        let bindings = OSAllocatedUnfairLock(initialState: 0)
+
+        init(source: DashFrameSource) { self.source = source }
+        func bind(streamID: UUID) { bindings.withLock { $0 += 1 } }
+    }
+#endif
 
 private actor VideoConnectionHarness {
     struct Receipt: Sendable {
@@ -1305,6 +1491,7 @@ private actor VideoConnectionHarness {
     private var enqueueGate: CheckedContinuation<Void, Never>?
     private var hold = false
     private(set) var projectionStarts = 0
+    private(set) var projectionStops = 0
     private(set) var mediaCommands: [String?] = []
     nonisolated let heldEnqueues: AsyncStream<Bool>
     nonisolated let stops: AsyncStream<Bool>
@@ -1378,7 +1565,12 @@ private actor VideoConnectionHarness {
     private func setActive(_ value: Bool, owner: UUID) {
         guard self.owner == owner else { return }
         active = value
-        if value { projectionStarts += 1 } else { stopped.yield(true) }
+        if value {
+            projectionStarts += 1
+        } else {
+            projectionStops += 1
+            stopped.yield(true)
+        }
         signal?.yield(.projection(value))
     }
     private func recordMedia(_ media: K1GMediaSnapshot?, owner: UUID) {
